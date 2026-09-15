@@ -67,6 +67,14 @@ trait ExternalSourceBase extends Logging {
 
   protected lazy val icebergProvider = IcebergProvider()
 
+  lazy val hasPaimonJar = {
+    PaimonProvider.isSupportedSparkVersion &&
+      Utils.classIsLoadable(PaimonProvider.cpuScanClassName) &&
+        Try(ShimReflectionUtils.loadClass(PaimonProvider.cpuScanClassName)).isSuccess
+  }
+
+  protected lazy val paimonProvider = ShimLoaderTemp.newPaimonProvider()
+
   // NoopWrite is a private final Scala object from Spark 3.3 through 4.2. Its class name is
   // therefore a stable way to recognize it without loading Spark's private implementation class.
   private val noopWriteClassName = "org.apache.spark.sql.execution.datasources.noop.NoopWrite$"
@@ -224,6 +232,9 @@ trait ExternalSourceBase extends Logging {
     }
     if (hasIcebergJar) {
       scans = scans ++ icebergProvider.getScans
+    }
+    if (hasPaimonJar) {
+      scans = scans ++ paimonProvider.getScans
     }
     scans ++ deltaProvider.getScans
   }
