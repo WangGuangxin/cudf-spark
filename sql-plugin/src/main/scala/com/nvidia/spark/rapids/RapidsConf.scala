@@ -860,6 +860,8 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val shuffleSpillWriteBandwidth: Long = get(SHUFFLE_SPILL_WRITE_BANDWIDTH)
 
+  lazy val shuffleSpillTotalBandwidth: Long = get(SHUFFLE_SPILL_TOTAL_BANDWIDTH)
+
   lazy val isUnspillEnabled: Boolean = get(UNSPILL)
 
   lazy val needDecimalGuarantees: Boolean = get(NEED_DECIMAL_OVERFLOW_GUARANTEES)
