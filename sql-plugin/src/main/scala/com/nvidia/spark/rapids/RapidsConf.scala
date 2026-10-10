@@ -856,6 +856,10 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val partialFileBufferMemoryThreshold: Double = get(PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD)
 
+  lazy val shuffleSpillReadBandwidth: Long = get(SHUFFLE_SPILL_READ_BANDWIDTH)
+
+  lazy val shuffleSpillWriteBandwidth: Long = get(SHUFFLE_SPILL_WRITE_BANDWIDTH)
+
   lazy val isUnspillEnabled: Boolean = get(UNSPILL)
 
   lazy val needDecimalGuarantees: Boolean = get(NEED_DECIMAL_OVERFLOW_GUARANTEES)

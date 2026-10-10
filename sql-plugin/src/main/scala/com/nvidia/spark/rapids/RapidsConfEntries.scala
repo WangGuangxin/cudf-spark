@@ -215,6 +215,26 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .booleanConf
     .createWithDefault(false)
 
+  val SHUFFLE_SPILL_READ_BANDWIDTH =
+    conf("spark.rapids.shuffle.spill.readBandwidth")
+      .doc("Maximum aggregate disk read bandwidth per executor for partial shuffle files, " +
+        "in bytes per second. This is intended for testing slow spill storage. A value of 0 " +
+        "disables throttling.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "Shuffle spill read bandwidth must be non-negative")
+      .createWithDefault(0L)
+
+  val SHUFFLE_SPILL_WRITE_BANDWIDTH =
+    conf("spark.rapids.shuffle.spill.writeBandwidth")
+      .doc("Maximum aggregate disk write bandwidth per executor for partial shuffle files, " +
+        "in bytes per second. This is intended for testing slow spill storage. A value of 0 " +
+        "disables throttling.")
+      .startupOnly()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "Shuffle spill write bandwidth must be non-negative")
+      .createWithDefault(0L)
+
   val SHUFFLE_TRANSPORT_EARLY_START = conf("spark.rapids.shuffle.transport.earlyStart")
     .doc("Enable early connection establishment for RAPIDS Shuffle")
     .startupOnly()
