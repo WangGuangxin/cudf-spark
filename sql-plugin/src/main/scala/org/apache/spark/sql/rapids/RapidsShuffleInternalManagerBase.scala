@@ -92,8 +92,8 @@ abstract class GpuShuffleBlockResolverBase(
           throw new IllegalStateException(s"The block $blockId is being managed by the catalog")
         }
 
-        // Fall back to disk-based resolver
-        wrapped.getBlockData(blockId, dirs)
+        // Fall back to the files written to disk
+        RapidsShuffleFileCache.getBlockData(wrapped, sbid, dirs)
 
       case sbbid: ShuffleBlockBatchId =>
         // ShuffleBlockBatchId contains multiple reduce partitions for batch fetch
@@ -2195,6 +2195,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   }
 
   override def unregisterShuffle(shuffleId: Int): Boolean = {
+    RapidsShuffleFileCache.removeShuffle(shuffleId)
     unregisterGpuShuffle(shuffleId)
     // We need to remove old shuffle blocks when Spark GC's a shuffle Id upstream.
     // In order to do so, we need to find the IndexShuffleBlockResolver in use.
