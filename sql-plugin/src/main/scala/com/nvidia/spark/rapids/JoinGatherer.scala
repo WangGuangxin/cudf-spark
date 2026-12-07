@@ -604,12 +604,15 @@ class JoinGathererImpl(
           isIdentityMap(gatherView, n)) {
         GpuColumnVector.incRefCounts(batch)
       } else {
-        val gatheredTable = withResource(GpuColumnVector.from(batch)) { table =>
-          table.gather(gatherView, boundsCheckPolicy)
-        }
-        withResource(gatheredTable) { gt =>
-          GpuColumnVector.from(gt, GpuColumnVector.extractTypes(batch))
-        }
+        DeferredNested.gatherWithDeferredStrings(batch, gatherView, boundsCheckPolicy)
+          .getOrElse {
+            val gatheredTable = withResource(GpuColumnVector.from(batch)) { table =>
+              table.gather(gatherView, boundsCheckPolicy)
+            }
+            withResource(gatheredTable) { gt =>
+              GpuColumnVector.from(gt, GpuColumnVector.extractTypes(batch))
+            }
+          }
       }
     }
     gatheredUpTo += n
@@ -628,11 +631,7 @@ class JoinGathererImpl(
 
   override def getBitSizeMap(n: Int): ColumnView = {
     val cb = data.getBatch
-    val inputBitCounts = withResource(GpuColumnVector.from(cb)) { table =>
-      withResource(table.rowBitCount()) { bits =>
-        bits.castTo(DType.INT64)
-      }
-    }
+    val inputBitCounts = DeferredNested.rowBitCounts(cb)
     // Gather the bit counts so we know what the output table will look like
     val gatheredBitCount = withResource(inputBitCounts) { inputBitCounts =>
       withResource(gatherMap.toColumnView(gatheredUpTo, n)) { gatherView =>

@@ -18,11 +18,11 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{ColumnVector => CudfColumn, DType, Scalar, Table}
+import ai.rapids.cudf.{ColumnVector => CudfColumn, ColumnView, DType, OutOfBoundsPolicy, Scalar, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import org.apache.spark.TaskContext
-import org.apache.spark.sql.types.{ArrayType, DataType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, StringType, StructType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
 private[rapids] class DeferredNested(
@@ -95,6 +95,131 @@ object DeferredNested {
   def isDeferred(cv: ColumnVector): Boolean = cv match {
     case gpu: GpuColumnVector => gpu.getDeferredColumn.isInstanceOf[DeferredNested]
     case _ => false
+  }
+
+  private lazy val stringGatherEnabled = org.apache.spark.SparkEnv.get.conf
+    .getBoolean("spark.rapids.sql.runtime.deferredStringGather.enabled", false)
+
+  private def deferAsGatheredString(origin: GpuColumnVector, map: CudfColumn,
+      size: Long): GpuColumnVector = {
+    new GpuColumnVector(origin.dataType(), new GatheredString(origin, map, size))
+  }
+
+  private final class GatheredString(val origin: GpuColumnVector, val indices: CudfColumn,
+      bytes: Long) extends DeferredNested(indices.getRowCount.toInt, bytes,
+      singletonList = false,
+      (start, end) => {
+        val requested = if (start == 0 && end == indices.getRowCount) {
+          indices.incRefCount()
+        } else {
+          indices.subVector(start, end)
+        }
+        withResource(requested) { map =>
+          gatherOne(origin.getBase, map, OutOfBoundsPolicy.NULLIFY)
+        }
+      },
+      (_, _, _) => throw new UnsupportedOperationException("A string has no struct fields"),
+      () => {
+        try origin.close() finally indices.close()
+      },
+      nonNull = false) {
+
+    def rowWidthInBits(): CudfColumn = {
+      withResource(new Table(origin.getBase)) { table =>
+        withResource(table.rowBitCount()) { widths =>
+          withResource(gatherOne(widths, indices, OutOfBoundsPolicy.NULLIFY)) { projected =>
+            withResource(Scalar.fromInt(0)) { zero =>
+              withResource(projected.replaceNulls(zero))(_.castTo(DType.INT64))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def gatherOne(values: CudfColumn, map: ColumnView,
+      policy: OutOfBoundsPolicy): CudfColumn = {
+    withResource(new Table(values)) { table =>
+      withResource(table.gather(map, policy))(_.getColumn(0).incRefCount())
+    }
+  }
+
+  private def composeGatheredString(input: GpuColumnVector, map: CudfColumn,
+      policy: OutOfBoundsPolicy): GpuColumnVector = {
+    val rows = map.getRowCount
+    val current = get(input)
+    val oldBytes = current.map(_.estimatedBytes).getOrElse(input.getBase.getDeviceMemorySize)
+    val estimated = math.max(1L, oldBytes / math.max(1L, input.getRowCount) * rows)
+    current match {
+      case Some(gathered: GatheredString) =>
+        val rebased = withResource(gatherOne(gathered.indices, map, policy)) { indices =>
+          withResource(Scalar.fromInt(Int.MinValue))(indices.replaceNulls)
+        }
+        closeOnExcept(rebased) { _ =>
+          val original = gathered.origin.incRefCount()
+          closeOnExcept(original)(_ => deferAsGatheredString(original, rebased, estimated))
+        }
+      case _ =>
+        val indices = map.incRefCount()
+        closeOnExcept(indices) { _ =>
+          val original = input.incRefCount()
+          closeOnExcept(original)(_ => deferAsGatheredString(original, indices, estimated))
+        }
+    }
+  }
+
+  def gatherWithDeferredStrings(input: ColumnarBatch, map: ColumnView, policy: OutOfBoundsPolicy)
+      : Option[ColumnarBatch] = {
+    if (!stringGatherEnabled || map.getRowCount < 65536) return None
+    val columns = GpuColumnVector.extractColumns(input)
+    val isString = columns.map(_.dataType() == StringType)
+    if (!isString.exists(identity)) return None
+    val plain = columns.zip(isString).collect { case (column, false) => column.getBase }
+    val gathered = if (plain.isEmpty) None else {
+      Some(withResource(new Table(plain: _*))(_.gather(map, policy)))
+    }
+    Some(withResource(gathered) { _ =>
+      withResource(map.copyToColumnVector()) { indices =>
+        var plainIndex = 0
+        val output = columns.indices.safeMap { i =>
+          val inputCol = columns(i)
+          if (isString(i)) {
+            composeGatheredString(inputCol, indices, policy): ColumnVector
+          } else {
+            val column = gathered.get.getColumn(plainIndex).incRefCount()
+            plainIndex += 1
+            closeOnExcept(column)(c => GpuColumnVector.from(c, inputCol.dataType())): ColumnVector
+          }
+        }
+        new ColumnarBatch(output.toArray, map.getRowCount.toInt)
+      }
+    })
+  }
+
+  def rowBitCounts(batch: ColumnarBatch): CudfColumn = {
+    val all = GpuColumnVector.extractColumns(batch)
+    val (strings, direct) = all.partition(c => get(c).exists(_.isInstanceOf[GatheredString]))
+    val plain = if (direct.isEmpty) {
+      withResource(Scalar.fromLong(0))(CudfColumn.fromScalar(_, batch.numRows()))
+    } else {
+      withResource(new Table(direct.map(_.getBase): _*)) { table =>
+        withResource(table.rowBitCount())(_.castTo(DType.INT64))
+      }
+    }
+    var accumulated = plain
+    try {
+      strings.foreach { column =>
+        val state = get(column).get.asInstanceOf[GatheredString]
+        withResource(state.rowWidthInBits()) { size =>
+          val updated = accumulated.add(size, DType.INT64)
+          accumulated.close()
+          accumulated = updated
+        }
+      }
+      accumulated.incRefCount()
+    } finally {
+      accumulated.close()
+    }
   }
 
   def isSingletonList(cv: GpuColumnVector): Boolean = get(cv).exists(_.singletonList)
@@ -323,6 +448,13 @@ object DeferredNested {
       case None =>
         val values = input.getBase.subVector(start, end)
         closeOnExcept(values)(c => GpuColumnVector.from(c, input.dataType()))
+      case Some(gathered: GatheredString) =>
+        val indices = gathered.indices.subVector(start, end)
+        closeOnExcept(indices) { _ =>
+          val origin = gathered.origin.incRefCount()
+          val size = gathered.estimatedBytes * (end - start) / math.max(1, gathered.rows)
+          closeOnExcept(origin)(_ => deferAsGatheredString(origin, indices, size))
+        }
       case Some(deferred) =>
         val original = input.incRefCount()
         val size = deferred.estimatedBytes * (end - start) / math.max(1, deferred.rows)
