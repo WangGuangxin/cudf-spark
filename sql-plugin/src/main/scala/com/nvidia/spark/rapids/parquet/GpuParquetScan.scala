@@ -85,7 +85,7 @@ import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkVector}
 import org.apache.spark.util.SerializableConfiguration
 
 /**
@@ -2898,6 +2898,269 @@ class MultiFileParquetPartitionReader(
     isSchemaCaseSensitive, maxReadBatchSizeRows, maxReadBatchSizeBytes, targetBatchSizeBytes,
     maxGpuColumnSizeBytes, skipReadEstimate, compressCfg, execMetrics, partitionSchema, poolConf,
     ignoreMissingFiles, ignoreCorruptFiles) {
+
+  private lazy val deferredNestedEnabled = org.apache.spark.SparkEnv.get.conf
+    .getBoolean("spark.rapids.sql.format.parquet.deferredNested.enabled", false)
+
+  private lazy val cachedLayout = org.apache.spark.SparkEnv.get.conf
+    .getBoolean("spark.rapids.sql.format.parquet.cachedSingletonLayout.enabled", false)
+
+  private lazy val localFileVersions = splits.iterator.flatMap { split =>
+    val path = split.toPath
+    if (path.toUri.getScheme != "file") {
+      None
+    } else {
+      try {
+        val localPath = java.nio.file.Paths.get(path.toUri)
+        val attrs = java.nio.file.Files.readAttributes(localPath,
+          "unix:dev,ino,size,ctime,lastModifiedTime")
+        val modified = attrs.get("lastModifiedTime").asInstanceOf[java.nio.file.attribute.FileTime]
+        Option.when(attrs.get("size") == java.lang.Long.valueOf(split.fileSize) &&
+          modified.toMillis == split.modificationTime) {
+          val identity = Seq("dev", "ino", "size", "ctime", "lastModifiedTime").map(attrs.get)
+          path.toString -> identity.mkString(":")
+        }
+      } catch {
+        case _: IOException | _: UnsupportedOperationException => None
+      }
+    }
+  }.toMap
+
+  private def layoutKeys(meta: CurrentChunkMeta, field: StructField)
+      : Seq[DeferredListLayoutCache.Key] = {
+    if (!cachedLayout) return Seq.empty
+    val groups = meta.currentChunk.groupsByFile
+    if (!groups.keysIterator.forall(path => localFileVersions.contains(path.toString))) {
+      return Seq.empty
+    }
+    groups.iterator.flatMap { case (path, group) =>
+      group.fileBlockGroup.blocks.iterator.map { info =>
+        val block = info.dataBlock.asInstanceOf[ParquetDataBlock].dataBlock
+        val columns = block.getColumns.asScala.iterator
+          .filter(_.getPath.toArray.head == field.name)
+          .map(col => (col.getPath.toDotString, col.getStartingPos, col.getTotalSize)).toVector.sorted
+        DeferredListLayoutCache.Key(path.toString, localFileVersions(path.toString),
+          field.dataType.json, block.getRowCount, columns)
+      }
+    }.toVector
+  }
+
+  private def projectNested(meta: CurrentChunkMeta, column: StructField, ordinals: Option[Seq[Int]],
+      includeOtherColumns: Boolean, omitNested: Boolean = false): CurrentChunkMeta = {
+    val array = column.dataType.asInstanceOf[ArrayType]
+    val struct = array.elementType.asInstanceOf[StructType]
+    val names = ordinals.map(_.iterator.map(i => struct(i).name).toSet)
+    val projectedColumn = ordinals.map { selection =>
+      column.copy(dataType = array.copy(elementType = StructType(selection.map(i => struct(i)))))
+    }.getOrElse(column)
+    def selectType(parquet: Type, selected: Set[String]): Option[Type] = {
+      if (parquet.isPrimitive) {
+        Option.when(selected.contains(parquet.getName))(parquet)
+      } else {
+        val group = parquet.asGroupType()
+        val children = group.getFields.asScala.flatMap(selectType(_, selected))
+        Option.when(children.nonEmpty)(group.withNewFields(children.asJava))
+      }
+    }
+
+    val original = meta.clippedSchema.asInstanceOf[ParquetSchemaWrapper].schema
+    val fields = original.getFields.asScala.flatMap { field =>
+      if (field.getName == column.name) {
+        if (omitNested) None else names.map(selectType(field, _)).getOrElse(Some(field))
+      } else {
+        Option.when(includeOtherColumns)(field)
+      }
+    }
+    val parquet = ParquetSchemaWrapper(new MessageType(original.getName, fields.asJava))
+    val schema = if (includeOtherColumns) {
+      StructType(meta.readSchema.fields.iterator.filterNot(f => omitNested && f.name == column.name)
+        .map(f => if (f.name == column.name) projectedColumn else f).toSeq)
+    } else {
+      StructType(Seq(projectedColumn))
+    }
+    val blocks = meta.currentChunk.groupsByFile.values.toSeq.flatMap(_.fileBlockGroup.blocks).map {
+      info =>
+        val block = info.asInstanceOf[ParquetSingleDataBlockMeta]
+        val data = block.dataBlock.dataBlock
+        val columns = data.getColumns.asScala.filter { entry =>
+          val path = entry.getPath.toArray
+          if (path.head == column.name) {
+            !omitNested && names.forall(_.contains(path.last))
+          } else {
+            includeOtherColumns
+          }
+        }.toSeq
+        val projected = GpuParquetUtils.newBlockMeta(data, columns)
+        block.copy(dataBlock = block.dataBlock.copy(dataBlock = projected),
+          schema = parquet, readSchema = schema)
+    }
+    meta.copy(clippedSchema = parquet, readSchema = schema,
+      currentChunk = FileMajorBlockChunk.fromBlocks(blocks))
+  }
+
+  private def loadNested(meta: CurrentChunkMeta, field: StructField, leaves: Option[Seq[Int]],
+      start: Int, count: Int): ColumnVector = {
+    if (count == 0) {
+      val array = field.dataType.asInstanceOf[ArrayType]
+      val shape = leaves.map { requested =>
+        val struct = array.elementType.asInstanceOf[StructType]
+        array.copy(elementType = StructType(requested.map(i => struct(i))))
+      }.getOrElse(array)
+      return withResource(GpuColumnVector.fromNull(0, shape))(_.getBase.incRefCount())
+    }
+    val limit = start.toLong + count
+    var position = 0L
+    var firstRow = -1L
+    val blocks = meta.currentChunk.groupsByFile.valuesIterator
+      .flatMap(_.fileBlockGroup.blocks).filter { block =>
+        val begin = position
+        position += block.dataBlock.getRowCount
+        val overlapping = begin < limit && position > start
+        if (overlapping && firstRow < 0) firstRow = begin
+        overlapping
+      }.toVector
+    require(blocks.nonEmpty, "Parquet row range lies outside the file partition")
+    val bounded = meta.copy(currentChunk = FileMajorBlockChunk.fromBlocks(blocks))
+    val selected = projectNested(bounded, field, leaves, includeOtherColumns = false)
+    val fragments = ArrayBuffer.empty[ColumnVector]
+    var current = Math.toIntExact(firstRow)
+    def appendRange(array: ColumnVector): Unit = {
+      val originalRows = array.getRowCount.toInt
+      val offset = current
+      current += originalRows
+      val lower = math.max(0, start - offset)
+      val upper = math.min(originalRows.toLong, limit - offset).toInt
+      if (lower < upper) {
+        val fragment = if (lower == 0 && upper == originalRows) {
+          array.incRefCount()
+        } else {
+          array.subVector(lower, upper)
+        }
+        fragments += fragment
+      }
+    }
+    def readArrays(f: ColumnVector => Unit): Unit = {
+      val (decoded, _, _) =
+        readUncachedBatchData(selected)
+      decoded.foreach { batch =>
+        withResource(batch) { b =>
+          f(b.column(0).asInstanceOf[GpuColumnVector].getBase)
+        }
+      }
+    }
+
+    try {
+      readArrays(appendRange)
+      require(fragments.map(_.getRowCount).sum == count,
+        "Parquet nested data did not match the projected row range")
+      if (fragments.length == 1) {
+        fragments.remove(0)
+      } else {
+        ColumnVector.concatenate(fragments.toArray: _*)
+      }
+    } finally {
+      fragments.safeClose()
+    }
+  }
+
+  override protected def readDeferredBatches(meta: CurrentChunkMeta)
+      : Option[Iterator[ColumnarBatch]] = {
+    if (!deferredNestedEnabled || ignoreMissingFiles ||
+        ignoreCorruptFiles || debugDumpAlways || meta.currentChunk.isEmpty) {
+      return None
+    }
+    val schema = meta.readSchema
+    val nested = schema.fields.zipWithIndex.filter { case (f, _) =>
+      f.dataType.isInstanceOf[ArrayType]
+    }
+    if (nested.length != 1) return None
+    val (field, ordinal) = nested.head
+    val struct = field.dataType.asInstanceOf[ArrayType].elementType match {
+      case s: StructType if s.fields.length >= 3 && s.fields.forall { f =>
+        f.dataType match {
+          case _: ArrayType | _: MapType | _: StructType => false
+          case _ => true
+        }
+      } => s
+      case _ => return None
+    }
+    val parquet = meta.clippedSchema.asInstanceOf[ParquetSchemaWrapper].schema
+    if (!schema.fields.forall(f => parquet.containsField(f.name))) return None
+
+    val blocks = meta.currentChunk.groupsByFile.valuesIterator
+      .flatMap(_.fileBlockGroup.blocks)
+      .map(_.dataBlock.asInstanceOf[ParquetDataBlock].dataBlock).toVector
+    val sizes = Array.fill[Long](struct.length)(0L)
+    val fieldIndex = struct.fieldNames.zipWithIndex.toMap
+    val names = fieldIndex.keySet
+    val eligible = blocks.forall { block =>
+      val seen = scala.collection.mutable.HashSet.empty[String]
+      block.getColumns.asScala.foreach { chunk =>
+        val path = chunk.getPath.toArray
+        if (path.head == field.name && names.contains(path.last)) {
+          seen += path.last
+          sizes(fieldIndex(path.last)) += chunk.getTotalSize
+        }
+      }
+      seen == names
+    }
+    if (!eligible) {
+      DeferredListLayoutCache.trace(s"${field.name} missing physical leaves")
+      return None
+    }
+    val anchor = sizes.indices.minBy(sizes)
+    val nestBytes = sizes.sum
+    val fullRows = meta.rowsPerPartition.sum
+    val keys = layoutKeys(meta, field)
+    val knownLayout = keys.nonEmpty && keys.forall(DeferredListLayoutCache.contains)
+    val projected = projectNested(meta, field, Some(Seq(anchor)), includeOtherColumns = true,
+      omitNested = knownLayout)
+    val (decoded, _, _) = readUncachedBatchData(projected)
+    var offset = 0
+    var allVerified = true
+    Some(decoded.map { batch =>
+      withResource(batch) { b =>
+        val start = offset
+        val rows = b.numRows()
+        offset += rows
+        val safeToDelay = knownLayout || {
+          val array = b.column(ordinal).asInstanceOf[GpuColumnVector].getBase
+          array.isSingleElementList() && withResource(array.referenceChild(0))(child => !child.hasNulls)
+        }
+        if (nestBytes >= 8L * 1024 * 1024) {
+          DeferredListLayoutCache.trace(s"${field.name} rows=$rows cached=$knownLayout " +
+            s"singleton=$safeToDelay bytes=$nestBytes")
+        }
+        allVerified &&= safeToDelay
+        if (!knownLayout && allVerified && offset == fullRows) {
+          keys.foreach(DeferredListLayoutCache.record)
+        }
+        val result = schema.fields.indices.safeMap { i =>
+          if (i != ordinal) {
+            val inputIndex = if (knownLayout && i > ordinal) i - 1 else i
+            b.column(inputIndex).asInstanceOf[GpuColumnVector].incRefCount(): SparkVector
+          } else if (safeToDelay) {
+            val approximation = math.max(1L, 2L * (nestBytes / math.max(1L, fullRows)) * rows)
+            DeferredNested.source(
+              field.dataType.asInstanceOf[ArrayType], rows, approximation,
+              (lower, upper) => loadNested(meta, field, None, start + lower, upper - lower),
+              (leaves, lower, upper) => {
+                withResource(loadNested(meta, field, Some(leaves), start + lower,
+                    upper - lower)) { array =>
+                  withResource(array.referenceChild(0)) { elements =>
+                    leaves.indices.safeMap(elements.referenceChild).toArray
+                  }
+                }
+              }): SparkVector
+          } else {
+            val value = loadNested(meta, field, None, start, rows)
+            closeOnExcept(value)(column => GpuColumnVector.from(column, field.dataType)): SparkVector
+          }
+        }
+        new ColumnarBatch(result.toArray, rows)
+      }
+    })
+  }
 
   override def readBufferToTablesAndClose(dataBuffer: HostMemoryBuffer, dataSize: Long,
       clippedSchema: SchemaBase, readDataSchema: StructType,

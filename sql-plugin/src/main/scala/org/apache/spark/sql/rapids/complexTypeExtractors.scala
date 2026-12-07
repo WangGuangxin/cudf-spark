@@ -56,8 +56,10 @@ case class GpuGetStructField(child: Expression, ordinal: Int, name: Option[Strin
     val dt = dataType
     withResourceIfAllowed(child.columnarEvalAny(batch)) {
       case cv: GpuColumnVector =>
-        withResource(cv.getBase.getChildColumnView(ordinal)) { view =>
-          GpuColumnVector.from(view.copyToColumnVector(), dt)
+        com.nvidia.spark.rapids.DeferredNested.extractField(cv, ordinal, dt).getOrElse {
+          withResource(cv.getBase.getChildColumnView(ordinal)) { view =>
+            GpuColumnVector.from(view.copyToColumnVector(), dt)
+          }
         }
       case s: GpuScalar =>
         // For a scalar in we want a scalar out.

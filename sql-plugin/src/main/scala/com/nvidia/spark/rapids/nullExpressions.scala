@@ -131,8 +131,13 @@ case class GpuIsNull(child: Expression) extends GpuUnaryExpression with Predicat
 
   override def sql: String = s"(${child.sql} IS NULL)"
 
-  override def doColumnar(input: GpuColumnVector): ColumnVector =
-    input.getBase.isNull
+  override def doColumnar(input: GpuColumnVector): ColumnVector = {
+    if (input.getDeferredColumn != null && input.getDeferredColumn.knownNotNull()) {
+      withResource(Scalar.fromBool(false))(ColumnVector.fromScalar(_, input.getRowCount.toInt))
+    } else {
+      input.getBase.isNull
+    }
+  }
 
   override def selfConvertsToAst: Boolean = true
 
@@ -147,8 +152,13 @@ case class GpuIsNotNull(child: Expression) extends GpuUnaryExpression with Predi
 
   override def sql: String = s"(${child.sql} IS NOT NULL)"
 
-  override def doColumnar(input: GpuColumnVector): ColumnVector =
-    input.getBase.isNotNull
+  override def doColumnar(input: GpuColumnVector): ColumnVector = {
+    if (input.getDeferredColumn != null && input.getDeferredColumn.knownNotNull()) {
+      withResource(Scalar.fromBool(true))(ColumnVector.fromScalar(_, input.getRowCount.toInt))
+    } else {
+      input.getBase.isNotNull
+    }
+  }
 
   override def selfConvertsToAst: Boolean = true
 

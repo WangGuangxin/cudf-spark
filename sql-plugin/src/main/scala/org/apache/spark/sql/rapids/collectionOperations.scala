@@ -653,6 +653,11 @@ case class GpuSize(child: Expression, legacySizeOfNull: Boolean)
   override def nullable: Boolean = if (legacySizeOfNull) false else super.nullable
 
   override protected def doColumnar(input: GpuColumnVector): cudf.ColumnVector = {
+    if (com.nvidia.spark.rapids.DeferredNested.isSingletonList(input)) {
+      return withResource(Scalar.fromInt(1)) { size =>
+        cudf.ColumnVector.fromScalar(size, input.getRowCount.toInt)
+      }
+    }
 
     // Compute sizes of cuDF.ListType to get sizes of each ArrayData or MapData, considering
     // MapData is represented as List of Struct in terms of cuDF.

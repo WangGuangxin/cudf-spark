@@ -420,6 +420,15 @@ object BatchWithPartitionDataUtils {
           case (startRow, endRow) => endRow - startRow
         }
       batchRows.map(numRows => new JustRowsColumnarBatch(numRows))
+    } else if (DeferredNested.hasDeferred(input)) {
+      val batches = DeferredNested.splitBatchAt(input, splitIndices)
+      withResource(batches) { _ =>
+        batches.indices.safeMap { i =>
+          val batch = batches(i)
+          batches(i) = null
+          SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+      }
     } else {
       val schema = GpuColumnVector.extractTypes(input)
       val splitInput = withResource(GpuColumnVector.from(input)) { table =>
