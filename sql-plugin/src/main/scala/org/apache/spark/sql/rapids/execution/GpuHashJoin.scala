@@ -1802,8 +1802,15 @@ class ConditionalHashJoinIterator(
     NvtxIdWithMetrics(NvtxRegistry.HASH_JOIN_GATHER_MAP, joinTime) {
       withResource(GpuColumnVector.from(leftData.getBatch)) { leftTable =>
         withResource(GpuColumnVector.from(rightData.getBatch)) { rightTable =>
-          // Dispatch the selected plan for this batch and return the gatherer.
-          val maps = hashBatch.plan match {
+          val rangeMaps = if (joinType.isInstanceOf[InnerLike] &&
+              leftKeys.getNumberOfColumns == 1 && rightKeys.getNumberOfColumns == 1) {
+            Option(JoinPrimitives.tryRangeInnerJoin(leftKeys, rightKeys, leftTable, rightTable,
+              lazyCompiledCondition.getForBuildRight)).map(maps => GatherMapsResult(maps(0), maps(1)))
+          } else {
+            None
+          }
+          // Fall back to the selected join implementation for other predicates or key types.
+          val maps = rangeMaps.getOrElse(hashBatch.plan match {
             case plan: InnerHashPlan =>
               computeInnerHashWithPost(leftKeys, rightKeys, leftTable, rightTable,
                 hashBatch.operation.get, plan.isFallback)
@@ -1813,7 +1820,7 @@ class ConditionalHashJoinIterator(
               computeWithMixedJoin(leftKeys, rightKeys, leftTable, rightTable, nullEquality)
             case other =>
               throw new IllegalStateException(s"unexpected conditional join plan $other")
-          }
+          })
           makeGatherer(maps, leftData, rightData, joinType)
         }
       }
