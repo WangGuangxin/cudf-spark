@@ -25,7 +25,7 @@ import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostMemoryAllocator, HostMemor
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.CudfTestHelper.withHostAllocator
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
-import com.nvidia.spark.rapids.jni.{Hash, RmmSpark}
+import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, Hash, RmmSpark}
 import com.nvidia.spark.rapids.shims.GpuHashPartitioning
 import org.mockito.Mockito.mockStatic
 import org.mockito.invocation.InvocationOnMock
@@ -195,7 +195,7 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
-  test("GPU kudo partitioning rejects oversized serialized batch") {
+  test("GPU kudo partitioning requests a split for an oversized serialized batch") {
     TrampolineUtil.cleanupAnyExistingSession()
     val conf = new SparkConf()
         .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
@@ -212,11 +212,10 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
         GpuColumnVector.incRefCounts(batch)
         val columns = GpuColumnVector.extractColumns(batch)
         val numRows = batch.numRows
-        val ex = intercept[IllegalArgumentException] {
+        val ex = intercept[GpuSplitAndRetryOOM] {
           gp.sliceInternalGpuOrCpuAndClose(numRows, partitionIndices, columns)
         }
-        assert(ex.getMessage.contains("exceeding the"))
-        assert(ex.getMessage.contains("reduce spark.rapids.sql.batchSizeBytes"))
+        assert(ex.getMessage.contains("exceeds the 10-byte limit"))
       }
     }
   }
