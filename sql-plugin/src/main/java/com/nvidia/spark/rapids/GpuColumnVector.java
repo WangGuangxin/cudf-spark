@@ -1125,7 +1125,7 @@ public class GpuColumnVector extends GpuColumnVectorBase {
    * Increment the reference count for all columns in the input batch.
    */
   public static ColumnarBatch incRefCounts(ColumnarBatch batch) {
-    for (ai.rapids.cudf.ColumnVector cv: extractBases(batch)) {
+    for (GpuColumnVector cv: extractColumns(batch)) {
       cv.incRefCount();
     }
     return batch;
@@ -1299,6 +1299,24 @@ public class GpuColumnVector extends GpuColumnVectorBase {
 
   private final ai.rapids.cudf.ColumnVector cudfCv;
 
+  /** An immutable column whose values may be retrieved later in the same task. */
+  public interface DeferredColumn extends AutoCloseable {
+    long getRowCount();
+    long getEstimatedBytes();
+    default boolean knownNotNull() { return false; }
+    ai.rapids.cudf.ColumnVector load();
+    @Override
+    void close();
+  }
+
+  private static final boolean TRACE_DEFERRED = "1".equals(System.getenv("NDS_DEFERRED_TRACE"));
+  private static final java.util.concurrent.atomic.AtomicInteger FULL_DEFERRED_LOADS =
+      new java.util.concurrent.atomic.AtomicInteger();
+  private final DeferredColumn deferred;
+  private ai.rapids.cudf.ColumnVector loaded;
+  private int deferredRefs;
+
+
   /**
    * Take an INT32 column vector and return a host side int array.  Don't use this for anything
    * too large.  Note that this ignores validity totally.
@@ -1321,28 +1339,64 @@ public class GpuColumnVector extends GpuColumnVectorBase {
   GpuColumnVector(DataType type, ai.rapids.cudf.ColumnVector cudfCv) {
     super(type);
     this.cudfCv = cudfCv;
+    this.deferred = null;
+  }
+
+  public GpuColumnVector(DataType type, DeferredColumn deferred) {
+    super(type);
+    this.cudfCv = null;
+    this.deferred = deferred;
+    this.deferredRefs = 1;
+  }
+
+  public final DeferredColumn getDeferredColumn() {
+    return deferred;
   }
 
   public final GpuColumnVector incRefCount() {
-    // Just pass through the reference counting
-    cudfCv.incRefCount();
+    if (deferred == null) {
+      cudfCv.incRefCount();
+    } else {
+      synchronized (this) {
+        if (deferredRefs <= 0) {
+          throw new IllegalStateException("Retaining a closed column");
+        }
+        deferredRefs++;
+      }
+    }
     return this;
   }
 
   @Override
   public final void close() {
-    // Just pass through the reference counting
-    cudfCv.close();
+    if (deferred == null) {
+      cudfCv.close();
+      return;
+    }
+    synchronized (this) {
+      if (deferredRefs <= 0) {
+        throw new IllegalStateException("Closing a released column");
+      }
+      if (--deferredRefs == 0) {
+        try {
+          if (loaded != null) loaded.close();
+        } finally {
+          loaded = null;
+          deferred.close();
+        }
+      }
+    }
   }
 
   @Override
   public final boolean hasNull() {
-    return cudfCv.hasNulls();
+    return deferred == null ? cudfCv.hasNulls() :
+        !deferred.knownNotNull() && getBase().hasNulls();
   }
 
   @Override
   public final int numNulls() {
-    return (int) cudfCv.getNullCount();
+    return deferred != null && deferred.knownNotNull() ? 0 : (int) getBase().getNullCount();
   }
 
   public static long getTotalDeviceMemoryUsed(ColumnarBatch batch) {
@@ -1358,10 +1412,14 @@ public class GpuColumnVector extends GpuColumnVectorBase {
       } else {
         HashSet<Long> found = new HashSet<>();
         for (int i = 0; i < batch.numCols(); i++) {
-          ai.rapids.cudf.ColumnVector cv = ((GpuColumnVector)batch.column(i)).getBase();
-          long id = cv.getNativeView();
-          if (found.add(id)) {
-            sum += cv.getDeviceMemorySize();
+          GpuColumnVector column = (GpuColumnVector) batch.column(i);
+          if (column.deferred != null) {
+            sum += column.deferred.getEstimatedBytes();
+          } else {
+            ai.rapids.cudf.ColumnVector cv = column.getBase();
+            if (found.add(cv.getNativeView())) {
+              sum += cv.getDeviceMemorySize();
+            }
           }
         }
       }
@@ -1373,10 +1431,13 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     long sum = 0;
     HashSet<Long> found = new HashSet<>();
     for (GpuColumnVector vector : vectors) {
-      ai.rapids.cudf.ColumnVector cv = vector.getBase();
-      long id = cv.getNativeView();
-      if (found.add(id)) {
-        sum += cv.getDeviceMemorySize();
+      if (vector.deferred != null) {
+        sum += vector.deferred.getEstimatedBytes();
+      } else {
+        ai.rapids.cudf.ColumnVector cv = vector.getBase();
+        if (found.add(cv.getNativeView())) {
+          sum += cv.getDeviceMemorySize();
+        }
       }
     }
     return sum;
@@ -1399,17 +1460,36 @@ public class GpuColumnVector extends GpuColumnVectorBase {
 
 
   public final ai.rapids.cudf.ColumnVector getBase() {
-    return cudfCv;
+    if (deferred == null) {
+      return cudfCv;
+    }
+    synchronized (this) {
+      if (deferredRefs <= 0) {
+        throw new IllegalStateException("Reading a closed column");
+      }
+      if (loaded == null) {
+        if (TRACE_DEFERRED && (type instanceof ArrayType || type instanceof StructType) &&
+            deferred.getEstimatedBytes() >= 8L * 1024 * 1024 &&
+            FULL_DEFERRED_LOADS.getAndIncrement() < 8) {
+          new Throwable("Materializing " + type + " rows=" + deferred.getRowCount())
+              .printStackTrace(System.err);
+        }
+        loaded = deferred.load();
+      }
+      return loaded;
+    }
   }
 
-  public final long getRowCount() { return cudfCv.getRowCount(); }
+  public final long getRowCount() {
+    return deferred == null ? cudfCv.getRowCount() : deferred.getRowCount();
+  }
 
   public final RapidsHostColumnVector copyToHost() {
-    return new RapidsHostColumnVector(type, cudfCv.copyToHost());
+    return new RapidsHostColumnVector(type, getBase().copyToHost());
   }
 
   public final RapidsHostColumnVector copyToHostAsync(Cuda.Stream stream) {
-    return new RapidsHostColumnVector(type, cudfCv.copyToHostAsync(stream));
+    return new RapidsHostColumnVector(type, getBase().copyToHostAsync(stream));
   }
 
   public final RapidsNullSafeHostColumnVector copyToNullSafeHost() {

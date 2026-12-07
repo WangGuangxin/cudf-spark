@@ -73,6 +73,8 @@ object ConcatAndConsumeAll {
         require(numRows <= Int.MaxValue, s"Cannot concatenate $numRows rows into one batch")
         new ColumnarBatch(Array.empty, numRows.toInt)
       }
+    } else if (DeferredNested.canConcat(arrayOfBatches)) {
+      DeferredNested.concatAndClose(arrayOfBatches)
     } else {
       val tables = arrayOfBatches.safeMap(GpuColumnVector.from)
       try {
@@ -436,8 +438,10 @@ abstract class AbstractGpuCoalesceIterator(
         case g: GpuColumnVectorFromBuffer =>
           g.getBuffer.getLength
         case _: GpuColumnVector =>
-          (0 until cb.numCols()).map {
-            i => cb.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
+          (0 until cb.numCols()).map { i =>
+            val column = cb.column(i).asInstanceOf[GpuColumnVector]
+            val delayed = column.getDeferredColumn
+            if (delayed != null) delayed.getEstimatedBytes else column.getBase.getDeviceMemorySize
           }.sum
         case g: GpuCompressedColumnVector =>
           g.getTableBuffer.getLength

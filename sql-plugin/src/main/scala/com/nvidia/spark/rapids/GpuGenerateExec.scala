@@ -913,6 +913,36 @@ case class GpuGenerateExec(
         SpillableColumnarBatch(input, SpillPriorities.ACTIVE_ON_DECK_PRIORITY),
         othersProjectList ++ genProjectList)
     }
+    val generatorColumn = othersProjectList.length
+    if (generator.isInstanceOf[GpuExplode] &&
+        DeferredNested.isSingletonList(projectedInput.column(generatorColumn)
+          .asInstanceOf[GpuColumnVector])) {
+      val batches = closeOnExcept(projectedInput) { input =>
+        val bytes = GpuColumnVector.getTotalDeviceMemoryUsed(input)
+        val splits = math.max(1L, (bytes - 1L) / batchTargetSize + 1L)
+        if (splits == 1 || input.numRows() <= 1) {
+          Array(input)
+        } else {
+          val rows = input.numRows()
+          val rowsPerSplit = math.max(1, math.ceil(rows.toDouble / splits).toInt)
+          val pieces = DeferredNested.splitBatchAt(input, rowsPerSplit until rows by rowsPerSplit)
+          closeOnExcept(pieces) { _ =>
+            input.close()
+            pieces
+          }
+        }
+      }
+      return safeIteratorFromSeq(batches.toSeq).map { part =>
+        NvtxIdWithMetrics(NvtxRegistry.GPU_GENERATE_PROJECT_SPLIT, opTime) {
+          withResource(part) { input =>
+            val output = DeferredNested.explode(input, generatorColumn).get
+            numOutputRows += output.numRows()
+            numOutputBatches += 1
+            output
+          }
+        }
+      }
+    }
     val splits = GpuGenerateUtils.getSplitsWithRetryAndClose(projectedInput, generator,
       othersProjectList.length, outer, batchTargetSize, opTime)
     new GpuGenerateIterator(splits, generator, othersProjectList.length, outer,

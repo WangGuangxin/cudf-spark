@@ -350,6 +350,10 @@ object SpillableColumnarBatch {
    */
   def apply(batch: ColumnarBatch,
       priority: Long): SpillableColumnarBatch = {
+    if (DeferredNested.hasDeferred(batch)) {
+      return DeferredNested.makeSpillable(batch, priority)
+    }
+    closeOnExcept(batch) { _ => DeferredNested.materializeScalarFields(batch) }
     Cuda.DEFAULT_STREAM.sync()
     val numRows = batch.numRows()
     if (batch.numCols() <= 0) {

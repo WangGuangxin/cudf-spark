@@ -582,16 +582,37 @@ class JoinGathererImpl(
 
   override def getFixedWidthBitSize: Option[Int] = fixedWidthRowSizeBits
 
+  private def isIdentityMap(map: ColumnView, rows: Int): Boolean = {
+    if (map.getNullCount != 0) return false
+    withResource(Scalar.fromInt(0)) { zero =>
+      withResource(Scalar.fromInt(1)) { one =>
+        withResource(ColumnVector.sequence(zero, one, rows)) { expected =>
+          withResource(map.equalTo(expected)) { same =>
+            withResource(same.all())(_.getBoolean)
+          }
+        }
+      }
+    }
+  }
+
   override def gatherNext(n: Int): ColumnarBatch = {
     val start = gatheredUpTo
     assert((start + n) <= totalRows)
     val ret = withResource(gatherMap.toColumnView(start, n)) { gatherView =>
       val batch = data.getBatch
-      val gatheredTable = withResource(GpuColumnVector.from(batch)) { table =>
-        table.gather(gatherView, boundsCheckPolicy)
-      }
-      withResource(gatheredTable) { gt =>
-        GpuColumnVector.from(gt, GpuColumnVector.extractTypes(batch))
+      if (start == 0 && n == totalRows && n == data.numRows && n >= 65536 &&
+          isIdentityMap(gatherView, n)) {
+        GpuColumnVector.incRefCounts(batch)
+      } else {
+        DeferredNested.gatherWithDeferredStrings(batch, gatherView, boundsCheckPolicy)
+          .getOrElse {
+            val gatheredTable = withResource(GpuColumnVector.from(batch)) { table =>
+              table.gather(gatherView, boundsCheckPolicy)
+            }
+            withResource(gatheredTable) { gt =>
+              GpuColumnVector.from(gt, GpuColumnVector.extractTypes(batch))
+            }
+          }
       }
     }
     gatheredUpTo += n
@@ -610,11 +631,7 @@ class JoinGathererImpl(
 
   override def getBitSizeMap(n: Int): ColumnView = {
     val cb = data.getBatch
-    val inputBitCounts = withResource(GpuColumnVector.from(cb)) { table =>
-      withResource(table.rowBitCount()) { bits =>
-        bits.castTo(DType.INT64)
-      }
-    }
+    val inputBitCounts = DeferredNested.rowBitCounts(cb)
     // Gather the bit counts so we know what the output table will look like
     val gatheredBitCount = withResource(inputBitCounts) { inputBitCounts =>
       withResource(gatherMap.toColumnView(gatheredUpTo, n)) { gatherView =>

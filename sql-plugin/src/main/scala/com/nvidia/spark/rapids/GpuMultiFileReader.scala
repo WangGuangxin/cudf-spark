@@ -1361,8 +1361,20 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    * reflects any changes made by [[prepareForDecode]], and the rows-per-partition array
    * is the result of [[getRowsPerPartition]] so callers do not need to invoke it again.
    */
+  protected def readDeferredBatches(meta: CurrentChunkMeta)
+      : Option[Iterator[ColumnarBatch]] = None
+
   private def readBatchData(
       meta: CurrentChunkMeta): (Iterator[ColumnarBatch], CurrentChunkMeta, Array[Long]) = {
+    readDeferredBatches(meta) match {
+      case Some(cached) => (cached, meta, meta.rowsPerPartition)
+      case None => readUncachedBatchData(meta)
+    }
+  }
+
+  protected final def readUncachedBatchData(
+      meta: CurrentChunkMeta)
+      : (Iterator[ColumnarBatch], CurrentChunkMeta, Array[Long]) = {
     if (meta.clippedSchema.isEmpty) {
       // not reading any data, so return a degenerate ColumnarBatch with the row count.
       // Still call prepareForDecode so subclass hooks are available to getRowsPerPartition.

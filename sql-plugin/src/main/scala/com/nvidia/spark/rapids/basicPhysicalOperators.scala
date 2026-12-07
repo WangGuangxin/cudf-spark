@@ -421,6 +421,26 @@ abstract class AbstractProjectSplitIterator(iter: Iterator[ColumnarBatch],
         }
         if (numSplits <= 1) {
           cb
+        } else if (DeferredNested.hasDeferred(cb)) {
+          numSplitsMetric += numSplits - 1
+          val spillable = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+          val parts = withRetryNoSplit(spillable) { attempt =>
+            withResource(attempt.getColumnarBatch()) { input =>
+              val rows = input.numRows()
+              val batchRows = math.ceil(rows.toDouble / numSplits).toInt
+              DeferredNested.splitBatchAt(input, batchRows until rows by batchRows)
+            }
+          }
+          withResource(parts) { _ =>
+            (1 until parts.length).foreach { i =>
+              val part = parts(i)
+              parts(i) = null
+              pending.enqueue(SpillableColumnarBatch(part, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
+            }
+            val first = parts(0)
+            parts(0) = null
+            first
+          }
         } else {
           // this should never happen but it is here just in case
           require(cb.numCols() > 0,
@@ -547,8 +567,15 @@ object PreProjectSplitIterator {
           val exprType = otherExpr.dataType
           // Get the actual size if it is just a pass-through column
           tieredProject.getPassThroughIndex(otherExpr).map { colId =>
-            getColumnSize(cb.column(colId).asInstanceOf[GpuColumnVector].getBase,
-              exprType, nullable, exprAmount)
+            val column = cb.column(colId).asInstanceOf[GpuColumnVector]
+            val delayed = column.getDeferredColumn
+            if (delayed != null) {
+              val estimate = delayed.getEstimatedBytes
+              if (hasOffset(exprType)) updateOffsetColumnSize(estimate)
+              estimate
+            } else {
+              getColumnSize(column.getBase, exprType, nullable, exprAmount)
+            }
           }.getOrElse {
             // minGpuMemory is not suitable for the meta size calculation here, so do it
             // separately.
@@ -1263,6 +1290,8 @@ object GpuFilter {
             }
           }
           new ColumnarBatch(Array(), rowCount)
+        } else if (DeferredNested.hasDeferred(cb)) {
+          DeferredNested.filter(checkedFilterMask, cb)
         } else {
           val colTypes = GpuColumnVector.extractTypes(cb)
           withResource(GpuColumnVector.from(cb)) { tbl =>
