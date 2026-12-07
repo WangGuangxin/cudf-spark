@@ -22,6 +22,7 @@ import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuff
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 import com.nvidia.spark.rapids.jni.kudo.KudoGpuSerializer
 
 import org.apache.spark.TaskContext
@@ -218,10 +219,10 @@ trait GpuPartitioning extends Partitioning {
           // This bound keeps the later Long->Int narrowings lossless:
           // offsetsHost.getLong(..).toInt and dataHost.getLength.toInt
           // (dataHost is sized to data.getLength).
-          require(data.getLength <= maxGpuSerializedSliceBytes,
-            s"GPU-serialized shuffle batch is ${data.getLength} bytes, exceeding the " +
-            s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
-            s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
+          if (data.getLength > maxGpuSerializedSliceBytes) {
+            throw new GpuSplitAndRetryOOM(
+              s"GPU-serialized shuffle batch exceeds the ${maxGpuSerializedSliceBytes}-byte limit")
+          }
           NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, d2hCopyTime) {
             closeOnExcept(HostMemoryBuffer.allocate(data.getLength)) { dataHost =>
               closeOnExcept(HostMemoryBuffer.allocate(offsets.getLength)) { offsetsHost =>
