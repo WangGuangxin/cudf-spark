@@ -87,10 +87,12 @@ class SpillablePartialFileHandle private (
   // State management
   @volatile private var spilledToDisk: Boolean = false
   override private[spill] var host: Option[ai.rapids.cudf.HostMemoryBuffer] = None
-  override val approxSizeInBytes: Long = initialCapacity
 
   // Track current buffer capacity (can grow via expansion)
-  private var currentBufferCapacity: Long = initialCapacity
+  @volatile private var currentBufferCapacity: Long =
+    if (storageMode == PartialFileStorageMode.MEMORY_WITH_SPILL) initialCapacity else 0L
+
+  override def approxSizeInBytes: Long = currentBufferCapacity
 
   // Protect from spill during write phase
   @volatile private var protectedFromSpill: Boolean = true
@@ -284,6 +286,7 @@ class SpillablePartialFileHandle private (
 
     // Release buffer and switch to file mode
     SpillFramework.removeFromHostStore(this)
+    currentBufferCapacity = 0L
     buffer.close()
     host = None
     spilledToDisk = true
@@ -662,6 +665,7 @@ class SpillablePartialFileHandle private (
       spilledToDisk = true
       spillCount += 1
       SpillFramework.removeFromHostStore(this)
+      currentBufferCapacity = 0L
       bufferToSpill.close()
       host = None
 
@@ -881,6 +885,7 @@ class SpillablePartialFileHandle private (
 
         // Release host buffer (removes from SpillFramework tracking and closes buffer)
         releaseHostResource()
+        currentBufferCapacity = 0L
 
         result
       }

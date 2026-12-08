@@ -160,7 +160,7 @@ trait StoreHandle extends AutoCloseable {
    * - If approxSizeInBytes  is 0, the object is tracked by the stores so it can be
    *   removed on shutdown, or by handle.close, but 0-byte handles are not spillable.
    */
-  val approxSizeInBytes: Long
+  def approxSizeInBytes: Long
 
   /**
    * This is used to resolve races between closing a handle and spilling.
@@ -1660,10 +1660,10 @@ trait SpillableStore[T <: SpillableHandle]
       spillableHandles.add(spillable)
     }
 
-    def trySpill(): Long = {
+    def trySpill(spillNeeded: Long = Long.MaxValue): Long = {
       var amountSpilled = 0L
       val it = spillableHandles.iterator()
-      while (it.hasNext) {
+      while (it.hasNext && amountSpilled < spillNeeded) {
         val handle = it.next()
         val spilled = handle.spill()
         if (spilled > 0) {
@@ -1717,7 +1717,7 @@ trait SpillableStore[T <: SpillableHandle]
         com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
         try {
           val plan = makeSpillPlan(spillNeeded)
-          val amountSpilled = plan.trySpill()
+          val amountSpilled = plan.trySpill(spillNeeded)
           postSpill(plan)
           amountSpilled
         } finally {
@@ -1763,26 +1763,31 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
     with Logging {
 
   private[spill] var totalSize: Long = 0L
+  private val trackedSizes = new util.IdentityHashMap[HostSpillableHandle[_], java.lang.Long]()
 
   private def tryTrack(handle: HostSpillableHandle[_]): Boolean = {
-    if (maxSize.isEmpty || handle.approxSizeInBytes == 0) {
-      super.doTrack(handle)
+    val handleSize = handle.approxSizeInBytes
+    if (maxSize.isEmpty || handleSize == 0) {
       // for now, keep this totalSize part, we technically
       // do not need to track `totalSize` if we don't have a limit
       synchronized {
-        totalSize += handle.approxSizeInBytes
+        if (super.doTrack(handle)) {
+          trackedSizes.put(handle, handleSize)
+          totalSize += handleSize
+        }
       }
       true
     } else {
       synchronized {
         val storeMaxSize = maxSize.get
-        if (totalSize > 0 && totalSize + handle.approxSizeInBytes > storeMaxSize) {
+        if (totalSize > 0 && totalSize + handleSize > storeMaxSize) {
           // we want to try to make room for this buffer
           false
         } else {
           // it fits
           if (super.doTrack(handle)) {
-            totalSize += handle.approxSizeInBytes
+            trackedSizes.put(handle, handleSize)
+            totalSize += handleSize
           }
           true
         }
@@ -1851,9 +1856,11 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
    * methods that are used by client code.
    */
   def trackNoSpill(handle: HostSpillableHandle[_]): Unit = {
+    val handleSize = handle.approxSizeInBytes
     synchronized {
       if (doTrack(handle)) {
-        totalSize += handle.approxSizeInBytes
+        trackedSizes.put(handle, handleSize)
+        totalSize += handleSize
       }
     }
   }
@@ -1861,9 +1868,20 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
   override def remove(handle: HostSpillableHandle[_]): Unit = {
     synchronized {
       if (doRemove(handle)) {
-        totalSize -= handle.approxSizeInBytes
+        val prev = trackedSizes.remove(handle)
+        if (prev != null) {
+          totalSize -= prev.longValue()
+        }
       }
     }
+  }
+
+  override def close(): Unit = {
+    synchronized {
+      trackedSizes.clear()
+      totalSize = 0L
+    }
+    super.close()
   }
 
   /**
