@@ -212,4 +212,15 @@ class GpuSemaphoreSuite extends AnyFunSuite
       produced.foreach(_.close())
     }
   }
+
+  test("GpuTaskMemoryEstimator preserves defaultEstimate until GPU memory is observed") {
+    val defaultEst = 4L * 1024 * 1024 * 1024
+    val observedMem = 512L * 1024 * 1024
+    val est = new GpuTaskMemoryEstimator(0, 1L, defaultEst, allowDynamicUpdate = true)
+    Thread.sleep(150)
+    assert(est.estimate() == defaultEst)
+
+    est.update(0L, observedMem)
+    assert(est.estimate() == observedMem)
+  }
 }

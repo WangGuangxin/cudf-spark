@@ -74,10 +74,11 @@ class GpuTaskMemoryEstimator(val stageId: Int,
 
   def estimate(): Long = {
     if (!allowDynamicUpdate) {
-      return defaultEstimate
-    }
-    if (maxMemory > defaultEstimate) {
+      defaultEstimate
+    } else if (maxMemory > defaultEstimate) {
       maxMemory
+    } else if (maxMemory <= 0) {
+      defaultEstimate
     } else {
       // Combine the default estimate and the current measured
       // amount proportionally based on how long we have been running
