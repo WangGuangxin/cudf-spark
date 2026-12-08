@@ -800,4 +800,47 @@ class SpillablePartialFileHandleSuite
       }
     }
   }
+
+  test("approxSizeInBytes tracks expanded capacity and spill stops at spillNeeded") {
+    val f1 = File.createTempFile("test-expand-spill-1-", ".tmp")
+    val f2 = File.createTempFile("test-expand-spill-2-", ".tmp")
+    try {
+      withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+          initialCapacity = 1024,
+          maxBufferSize = testMaxBufferSize,
+          memoryThreshold = 0.99,
+          spillFile = f1)) { h1 =>
+        withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+            initialCapacity = 1024,
+            maxBufferSize = testMaxBufferSize,
+            memoryThreshold = 0.99,
+            spillFile = f2)) { h2 =>
+          val payload = new Array[Byte](8192)
+          Arrays.fill(payload, 7.toByte)
+          h1.write(payload, 0, payload.length)
+          h2.write(payload, 0, payload.length)
+          assert(h1.approxSizeInBytes >= 8192L)
+          assert(h2.approxSizeInBytes >= 8192L)
+          assert(SpillFramework.stores.hostStore.totalSize ==
+            h1.approxSizeInBytes + h2.approxSizeInBytes)
+          h1.finishWrite()
+          h2.finishWrite()
+
+          val spilled = SpillFramework.stores.hostStore.spill(4096L)
+          assert(spilled >= 8192L)
+          val spilledCount = Seq(h1, h2).count(_.isSpilled)
+          assert(spilledCount == 1,
+            s"Expected only one expanded handle to spill for 4KB request, got $spilledCount")
+          val spilledHandle = if (h1.isSpilled) h1 else h2
+          val retainedHandle = if (h1.isSpilled) h2 else h1
+          assert(spilledHandle.approxSizeInBytes == 0L)
+          assert(SpillFramework.stores.hostStore.totalSize == retainedHandle.approxSizeInBytes)
+        }
+      }
+      assert(SpillFramework.stores.hostStore.totalSize == 0L)
+    } finally {
+      f1.delete()
+      f2.delete()
+    }
+  }
 }
