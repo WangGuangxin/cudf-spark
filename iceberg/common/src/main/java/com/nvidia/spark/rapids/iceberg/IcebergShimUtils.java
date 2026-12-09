@@ -150,11 +150,9 @@ public interface IcebergShimUtils {
      * Open a shaded {@link ParquetFileReader} for an iceberg {@link IcebergInputFile}.
      *
      * <p>The default impl opens via
-     * {@code ParquetFileReader.open(InputFile, ParquetReadOptions)} without footer caching
-     * and bumps the footer-miss counter on every call so dashboards see non-zero activity
-     * instead of silently interpreting "all zeros" as "everything was cached". This default
-     * is used by 1.6.x / 1.9.x whose shaded {@code ParquetFileReader} has no public API to
-     * inject pre-parsed footer metadata. 1.10.x overrides this to route through
+     * {@code ParquetFileReader.open(InputFile, ParquetReadOptions)}. For an input with a
+     * planned length, a cached tail is exposed at its original file offsets. This default
+     * is used by 1.6.x / 1.9.x. 1.10.x overrides this to route through
      * {@code FileCache} via the 4-arg
      * {@code (InputFile, ParquetMetadata, ParquetReadOptions, SeekableInputStream)}
      * constructor.
@@ -164,6 +162,9 @@ public interface IcebergShimUtils {
             Path filePath,
             ParquetReadOptions options,
             scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
+        if (inputFile.getKnownLength().isPresent()) {
+            return GpuParquetIO.openReaderWithCachedTail(inputFile, filePath, options, metrics);
+        }
         Option<GpuMetric> opt = metrics.get(GpuMetric.FILECACHE_FOOTER_MISSES());
         GpuMetric missCounter = opt.isDefined() ? opt.get() : NoopMetric$.MODULE$;
         missCounter.$plus$eq(1L);

@@ -92,11 +92,24 @@ object ParquetFooterUtils {
       inputFile: RapidsInputFile,
       metrics: Map[String, GpuMetric],
       readFooterBuffer: => HostMemoryBuffer): HostMemoryBuffer = {
+    getOrCacheFooterBuffer(inputFile, metrics, readFooterBuffer).getOrElse {
+      closeOnExcept(readFooterBuffer) { footer =>
+        metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE, NoopMetric) += footer.getLength
+        footer
+      }
+    }
+  }
+
+  /** Reads the footer only if the cache has it or grants a population token. */
+  def getOrCacheFooterBuffer(
+      inputFile: RapidsInputFile,
+      metrics: Map[String, GpuMetric],
+      readFooterBuffer: => HostMemoryBuffer): Option[HostMemoryBuffer] = {
     FileCache.get.getFooter(inputFile).map { footer =>
       metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS, NoopMetric) += 1
       metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS_SIZE, NoopMetric) += footer.getLength
       footer
-    }.getOrElse {
+    }.orElse {
       metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES, NoopMetric) += 1
       val cacheToken = FileCache.get.startFooterCache(inputFile)
       cacheToken.map { token =>
@@ -113,12 +126,6 @@ object ParquetFooterUtils {
           if (needTokenCancel) {
             token.cancel()
           }
-        }
-      }.getOrElse {
-        closeOnExcept(readFooterBuffer) { footer =>
-          metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE, NoopMetric) +=
-            footer.getLength
-          footer
         }
       }
     }

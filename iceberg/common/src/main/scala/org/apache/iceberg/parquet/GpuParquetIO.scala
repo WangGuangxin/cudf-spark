@@ -16,16 +16,25 @@
 
 package org.apache.iceberg.parquet
 
+import java.io.{EOFException, InputStream}
+
+import scala.util.control.NonFatal
+
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
+import com.nvidia.spark.rapids.parquet.ParquetFooterUtils
 import org.apache.hadoop.fs.Path
 import org.apache.iceberg.io.InputFile
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
-import org.apache.iceberg.shaded.org.apache.parquet.io.{InputFile => ShadedInputFile}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{ParquetFileReader, ParquetFileWriter}
+import org.apache.iceberg.shaded.org.apache.parquet.io.{DelegatingSeekableInputStream,
+  InputFile => ShadedInputFile, SeekableInputStream}
 
-object GpuParquetIO {
+import org.apache.spark.internal.Logging
+
+object GpuParquetIO extends Logging {
   def file(file: InputFile): ShadedInputFile = {
     GpuParquetIOAccess.file(file)
   }
@@ -41,9 +50,7 @@ object GpuParquetIO {
 
   /**
    * Open a shaded `ParquetFileReader`. Footer caching is version-dependent and resolved via
-   * `IcebergShimUtils.openParquetReader`: 1.10.x overrides it to cache via `FileCache`, while
-   * 1.6.x / 1.9.x inherit the no-cache default (their shaded parquet has no way to inject a
-   * pre-parsed footer).
+   * `IcebergShimUtils.openParquetReader`: newer shims inject parsed metadata directly.
    */
   def openReader(
       inputFile: IcebergInputFile,
@@ -51,5 +58,103 @@ object GpuParquetIO {
       options: ParquetReadOptions,
       metrics: Map[String, GpuMetric]): ParquetFileReader = {
     ShimUtils.openParquetReader(inputFile, filePath, options, metrics)
+  }
+
+  def openReaderWithCachedTail(
+      inputFile: IcebergInputFile,
+      filePath: Path,
+      options: ParquetReadOptions,
+      metrics: Map[String, GpuMetric]): ParquetFileReader = {
+    val underlying = file(inputFile)
+    val length = inputFile.getKnownLength.getAsLong
+    val cachedInput = try {
+      ParquetFooterUtils.getOrCacheFooterBuffer(inputFile, metrics,
+          ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath)).flatMap { footer =>
+        withResource(footer) { buffer =>
+          val tailLength = buffer.getLength - ParquetFileWriter.MAGIC.length
+          if (tailLength <= 0 || tailLength > length || tailLength > Int.MaxValue) {
+            None
+          } else {
+            val tail = new Array[Byte](tailLength.toInt)
+            buffer.getBytes(tail, 0, ParquetFileWriter.MAGIC.length, tail.length)
+            Some(new FooterCachedParquetInputFile(underlying, length, tail))
+          }
+        }
+      }
+    } catch {
+      case NonFatal(e) =>
+        logDebug(s"Could not use the cached Iceberg Parquet footer for $filePath", e)
+        None
+    }
+    ParquetFileReader.open(cachedInput.getOrElse(underlying), options)
+  }
+}
+
+/** Serves the footer at its original offsets and opens the object only for other reads. */
+private[parquet] final class FooterCachedParquetInputFile(
+    underlying: ShadedInputFile,
+    length: Long,
+    tail: Array[Byte]) extends ShadedInputFile {
+  private val tailStart = length - tail.length
+
+  override def getLength: Long = length
+
+  override def newStream(): SeekableInputStream = {
+    val input = new TailCachedStream
+    new DelegatingSeekableInputStream(input) {
+      override def getPos: Long = input.position
+      override def seek(offset: Long): Unit = {
+        if (offset < 0 || offset > length) {
+          throw new EOFException(s"Invalid Parquet file position $offset")
+        }
+        input.position = offset
+      }
+    }
+  }
+
+  private final class TailCachedStream extends InputStream {
+    var position: Long = 0L
+    private var remote: SeekableInputStream = _
+    private val oneByte = new Array[Byte](1)
+
+    override def read(): Int = {
+      if (read(oneByte, 0, 1) == -1) -1 else oneByte(0) & 0xff
+    }
+
+    override def read(bytes: Array[Byte], offset: Int, count: Int): Int = {
+      if (offset < 0 || count < 0 || offset > bytes.length - count) {
+        throw new IndexOutOfBoundsException
+      }
+      if (count == 0) {
+        return 0
+      }
+      if (position >= length) {
+        return -1
+      }
+      val copied = if (position >= tailStart) {
+        val size = math.min(count.toLong, length - position).toInt
+        System.arraycopy(tail, (position - tailStart).toInt, bytes, offset, size)
+        size
+      } else {
+        if (remote == null) {
+          remote = underlying.newStream()
+        }
+        if (remote.getPos != position) {
+          remote.seek(position)
+        }
+        remote.read(bytes, offset, math.min(count.toLong, tailStart - position).toInt)
+      }
+      if (copied > 0) {
+        position += copied
+      }
+      copied
+    }
+
+    override def close(): Unit = {
+      if (remote != null) {
+        remote.close()
+        remote = null
+      }
+    }
   }
 }
