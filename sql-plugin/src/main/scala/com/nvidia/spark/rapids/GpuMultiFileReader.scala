@@ -32,6 +32,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.fileio.OssParallelRangeReader
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.commons.io.IOUtils
@@ -179,7 +180,8 @@ trait MultiFileReaderFunctions {
     "msg=method getAllStatistics in class FileSystem is deprecated"
   )
   protected def fileSystemBytesRead(): Long = {
-    FileSystem.getAllStatistics.asScala.map(_.getThreadStatistics.getBytesRead).sum
+    FileSystem.getAllStatistics.asScala.map(_.getThreadStatistics.getBytesRead).sum +
+      OssParallelRangeReader.getWorkerBytesRead
   }
 }
 

@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.security.UserGroupInformation;
 
 import java.io.DataInputStream;
@@ -39,6 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class OssParallelRangeReader {
     private static final String ENABLED = "fs.oss.rapids.perfio.enabled";
     private static final int PARALLEL_READ_THREADS = 8;
+    private static final ThreadLocal<Long> WORKER_BYTES_READ = ThreadLocal.withInitial(() -> 0L);
 
     private static final class ParallelReads {
         private static final ExecutorService POOL = Executors.newFixedThreadPool(
@@ -53,6 +55,11 @@ public final class OssParallelRangeReader {
 
     public static boolean isEnabled(Configuration conf) {
         return conf.getBoolean(ENABLED, false);
+    }
+
+    /** Cumulative Hadoop bytes read by parallel workers on behalf of the calling thread. */
+    public static long getWorkerBytesRead() {
+        return WORKER_BYTES_READ.get();
     }
 
     /**
@@ -92,17 +99,18 @@ public final class OssParallelRangeReader {
         UserGroupInformation user = UserGroupInformation.getCurrentUser();
         ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
         AtomicInteger nextRange = new AtomicInteger();
-        CompletableFuture<?>[] readers = new CompletableFuture<?>[
-                Math.min(PARALLEL_READ_THREADS, copyRanges.size())];
-        for (int i = 0; i < readers.length; i++) {
-            readers[i] = CompletableFuture.runAsync(() -> {
+        int workerCount = Math.min(PARALLEL_READ_THREADS, copyRanges.size());
+        List<CompletableFuture<Long>> readers = new ArrayList<>(workerCount);
+        for (int i = 0; i < workerCount; i++) {
+            readers.add(CompletableFuture.supplyAsync(() -> {
                 Thread thread = Thread.currentThread();
                 ClassLoader original = thread.getContextClassLoader();
                 thread.setContextClassLoader(classLoader);
                 try {
-                    user.doAs((PrivilegedExceptionAction<Void>) () -> {
+                    return user.doAs((PrivilegedExceptionAction<Long>) () -> {
+                        long before = currentThreadBytesRead();
                         copyRanges(file, output, copyRanges, nextRange, bufferSize);
-                        return null;
+                        return Math.max(0L, currentThreadBytesRead() - before);
                     });
                 } catch (IOException e) {
                     throw new CompletionException(e);
@@ -111,17 +119,29 @@ public final class OssParallelRangeReader {
                 } finally {
                     thread.setContextClassLoader(original);
                 }
-            }, ParallelReads.POOL);
+            }, ParallelReads.POOL));
         }
         // Wait for every writer before the caller can close the host buffer, even on failure.
         try {
-            CompletableFuture.allOf(readers).join();
+            CompletableFuture.allOf(readers.toArray(new CompletableFuture<?>[0])).join();
         } catch (CompletionException e) {
             if (e.getCause() instanceof IOException) {
                 throw (IOException) e.getCause();
             }
             throw e;
         }
+        long total = getWorkerBytesRead();
+        for (CompletableFuture<Long> reader : readers) {
+            total += reader.join();
+        }
+        WORKER_BYTES_READ.set(total);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static long currentThreadBytesRead() {
+        return FileSystem.getAllStatistics().stream()
+                .mapToLong(stats -> stats.getThreadStatistics().getBytesRead())
+                .sum();
     }
 
     private static void copyRanges(RapidsInputFile file, HostMemoryBuffer output,

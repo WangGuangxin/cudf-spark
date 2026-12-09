@@ -48,12 +48,14 @@ class HadoopInputFileSuite extends AnyFunSuite {
   test("parallel reads copy chunked ranges to their output offsets") {
     withParallelInputFile { input =>
       withResource(HostMemoryBuffer.allocate(9, false)) { output =>
+        val bytesBefore = OssParallelRangeReader.getWorkerBytesRead
         input.readVectored(output, Arrays.asList(
           new CopyRange(20, 4, 5),
           new CopyRange(7, 5, 0)))
         val actual = new Array[Byte](9)
         output.getBytes(actual, 0, 0, actual.length)
         assert(actual.toSeq == Seq[Byte](7, 8, 9, 10, 11, 20, 21, 22, 23))
+        assert(OssParallelRangeReader.getWorkerBytesRead - bytesBefore >= actual.length)
       }
     }
   }
