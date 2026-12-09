@@ -28,6 +28,7 @@ import org.apache.iceberg.io.InputFile;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Implementation of {@link RapidsFileIO} using the Iceberg {@link FileIO}.
@@ -68,9 +69,16 @@ public class IcebergFileIO implements RapidsFileIO {
    * @param inputFile the Iceberg input file to wrap
    */
   public IcebergInputFile newInputFile(InputFile inputFile) {
+    return newInputFile(inputFile, OptionalLong.empty());
+  }
+
+  public IcebergInputFile newInputFile(InputFile inputFile, OptionalLong knownLength) {
     Objects.requireNonNull(inputFile, "inputFile can't be null");
-    if (ossParallelReads && inputFile.location().startsWith("oss://")) {
-      return new IcebergInputFile(inputFile) {
+    if (inputFile.location().startsWith("oss://")) {
+      if (!ossParallelReads) {
+        return new IcebergInputFile(inputFile, knownLength);
+      }
+      return new IcebergInputFile(inputFile, knownLength) {
         @Override
         public void readVectored(HostMemoryBuffer output, List<CopyRange> ranges)
             throws IOException {

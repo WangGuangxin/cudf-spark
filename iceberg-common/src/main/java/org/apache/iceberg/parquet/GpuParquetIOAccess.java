@@ -17,6 +17,7 @@
 package org.apache.iceberg.parquet;
 
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 
 /** Package-local access to Iceberg Parquet internals. */
 public final class GpuParquetIOAccess {
@@ -25,5 +26,31 @@ public final class GpuParquetIOAccess {
 
   public static org.apache.iceberg.shaded.org.apache.parquet.io.InputFile file(InputFile file) {
     return ParquetIO.file(file);
+  }
+
+  public static org.apache.iceberg.shaded.org.apache.parquet.io.InputFile file(
+      InputFile file, long knownLength) {
+    // The generic Iceberg adapter opens the supplied stream without an eager Hadoop getStat().
+    return ParquetIO.file(new InputFile() {
+      @Override
+      public long getLength() {
+        return knownLength;
+      }
+
+      @Override
+      public SeekableInputStream newStream() {
+        return file.newStream();
+      }
+
+      @Override
+      public String location() {
+        return file.location();
+      }
+
+      @Override
+      public boolean exists() {
+        return file.exists();
+      }
+    });
   }
 }

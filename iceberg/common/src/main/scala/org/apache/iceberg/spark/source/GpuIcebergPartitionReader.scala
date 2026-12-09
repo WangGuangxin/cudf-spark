@@ -16,6 +16,8 @@
 
 package org.apache.iceberg.spark.source
 
+import java.util.OptionalLong
+
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.GpuMetric
@@ -123,10 +125,16 @@ class GpuIcebergPartitionReader(
         fileIO.newInputFile(locationOf(f)),
         f.keyMetadata()))
 
+    // The manifest size is physical and cannot describe the decrypted stream of encrypted files.
+    val knownLengths = tasks.iterator.map(_.file()).filter { file =>
+      locationOf(file).startsWith("oss://") && file.keyMetadata() == null &&
+        file.fileSizeInBytes() > 0
+    }.map(file => locationOf(file) -> OptionalLong.of(file.fileSizeInBytes())).toMap
     val inputFiles = table.encryption()
       .decrypt(encryptedFiles.asJava)
       .asScala
-      .map(f => f.location() -> rapidsFileIO.newInputFile(f))
+      .map(f => f.location() -> rapidsFileIO.newInputFile(
+        f, knownLengths.getOrElse(f.location(), OptionalLong.empty())))
       .toMap
 
     val taskMap = toMapStrict(tasks.map(t => {

@@ -37,7 +37,7 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg
 
 import java.io.IOException
-import java.util.{Arrays, Collections}
+import java.util.{Arrays, Collections, OptionalLong}
 import java.util.concurrent.{Callable, CountDownLatch, CyclicBarrier, ExecutionException, Executors,
   TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicInteger
@@ -49,6 +49,7 @@ import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.conf.Configuration
 import org.apache.iceberg.io.{FileIO, InputFile, OutputFile, SeekableInputStream}
+import org.apache.iceberg.parquet.GpuParquetIO
 import org.scalatest.funsuite.AnyFunSuite
 
 class IcebergOssInputFileSuite extends AnyFunSuite {
@@ -134,6 +135,22 @@ class IcebergOssInputFileSuite extends AnyFunSuite {
       assert(delegate.opened.get() == 1)
       assert(delegate.closed.get() == 1)
     }
+  }
+
+  test("the shaded Parquet input reuses the planned OSS file length") {
+    val delegate = new InMemoryInputFile("oss://bucket/file") {
+      override def getLength(): Long = fail("Unexpected remote file length lookup")
+    }
+    val input = new IcebergFileIO(fileIO).newInputFile(delegate, OptionalLong.of(32L))
+    assert(input.getDelegate eq delegate)
+    assert(input.getLength == 32L)
+    val parquetInput = GpuParquetIO.file(input)
+    assert(parquetInput.getLength == 32L)
+    withResource(parquetInput.newStream()) { stream =>
+      stream.seek(7L)
+    }
+    assert(delegate.opened.get() == 1)
+    assert(delegate.closed.get() == 1)
   }
 
   test("empty, single and overlapping ranges keep the serial Iceberg behavior") {

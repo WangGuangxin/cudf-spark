@@ -22,6 +22,7 @@ import org.apache.iceberg.io.InputFile;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Implementation of {@link RapidsInputFile} using the Iceberg {@link InputFile}.
@@ -31,10 +32,16 @@ import java.util.Objects;
  */
 public class IcebergInputFile implements RapidsInputFile {
   private final InputFile delegate;
+  private final OptionalLong knownLength;
 
   public IcebergInputFile(InputFile delegate) {
+    this(delegate, OptionalLong.empty());
+  }
+
+  public IcebergInputFile(InputFile delegate, OptionalLong knownLength) {
     Objects.requireNonNull(delegate, "delegate can't be null");
     this.delegate = delegate;
+    this.knownLength = knownLength;
   }
 
   @Override
@@ -44,7 +51,11 @@ public class IcebergInputFile implements RapidsInputFile {
 
   @Override
   public long getLength() throws IOException {
-    return delegate.getLength();
+    return knownLength.isPresent() ? knownLength.getAsLong() : delegate.getLength();
+  }
+
+  public OptionalLong getKnownLength() {
+    return knownLength;
   }
 
   @Override

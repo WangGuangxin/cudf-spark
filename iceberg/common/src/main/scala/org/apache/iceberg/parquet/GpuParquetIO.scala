@@ -30,6 +30,15 @@ object GpuParquetIO {
     GpuParquetIOAccess.file(file)
   }
 
+  def file(file: IcebergInputFile): ShadedInputFile = {
+    val length = file.getKnownLength
+    if (length.isPresent) {
+      GpuParquetIOAccess.file(file.getDelegate, length.getAsLong)
+    } else {
+      GpuParquetIOAccess.file(file.getDelegate)
+    }
+  }
+
   /**
    * Open a shaded `ParquetFileReader`. Footer caching is version-dependent and resolved via
    * `IcebergShimUtils.openParquetReader`: 1.10.x overrides it to cache via `FileCache`, while
