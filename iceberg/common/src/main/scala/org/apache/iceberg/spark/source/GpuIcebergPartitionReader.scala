@@ -20,6 +20,7 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.MapUtil.toMapStrict
+import com.nvidia.spark.rapids.fileio.OssParallelRangeReader
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.{IcebergDeletionVector, ShimUtils}
 import com.nvidia.spark.rapids.iceberg.ShimUtils.locationOf
@@ -44,7 +45,8 @@ class GpuIcebergPartitionReader(
   
   private lazy val table = GpuSparkScanAccess.table(task.cpuPartition)
   private lazy val fileIO = table.io()
-  private lazy val rapidsFileIO = new IcebergFileIO(fileIO)
+  private lazy val rapidsFileIO = new IcebergFileIO(
+    fileIO, OssParallelRangeReader.isEnabled(task.hadoopConf.value.value))
   private lazy val conf = newConf()
   private lazy val (inputFiles, tasks) = collectFiles()
   private lazy val deleteInfoMap =

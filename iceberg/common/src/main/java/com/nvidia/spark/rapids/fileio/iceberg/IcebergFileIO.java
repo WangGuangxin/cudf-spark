@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids.fileio.iceberg;
 
+import ai.rapids.cudf.HostMemoryBuffer;
+import com.nvidia.spark.rapids.fileio.OssParallelRangeReader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
@@ -24,6 +26,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -34,6 +37,7 @@ import java.util.Objects;
  */
 public class IcebergFileIO implements RapidsFileIO {
   private final FileIO delegate;
+  private final boolean ossParallelReads;
 
   /**
    * Constructs an IcebergFileIO with the given Iceberg FileIO delegate.
@@ -43,8 +47,13 @@ public class IcebergFileIO implements RapidsFileIO {
    *                 iceberg table/catalog close.
    */
   public IcebergFileIO(FileIO delegate) {
+    this(delegate, false);
+  }
+
+  public IcebergFileIO(FileIO delegate, boolean ossParallelReads) {
     Objects.requireNonNull(delegate, "delegate can't be null");
     this.delegate = delegate;
+    this.ossParallelReads = ossParallelReads;
   }
 
 
@@ -60,6 +69,19 @@ public class IcebergFileIO implements RapidsFileIO {
    */
   public IcebergInputFile newInputFile(InputFile inputFile) {
     Objects.requireNonNull(inputFile, "inputFile can't be null");
+    if (ossParallelReads && inputFile.location().startsWith("oss://")) {
+      return new IcebergInputFile(inputFile) {
+        @Override
+        public void readVectored(HostMemoryBuffer output, List<CopyRange> ranges)
+            throws IOException {
+          // Open every stream through IcebergInputFile so it uses the decrypted delegate.
+          if (!OssParallelRangeReader.tryRead(
+              this, output, ranges, DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE)) {
+            super.readVectored(output, ranges);
+          }
+        }
+      };
+    }
     return IcebergS3InputFile.maybeCreate(inputFile, delegate);
   }
 

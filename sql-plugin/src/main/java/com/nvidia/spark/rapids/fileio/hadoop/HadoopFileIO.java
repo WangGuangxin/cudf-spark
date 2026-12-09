@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio.hadoop;
 
+import com.nvidia.spark.rapids.fileio.OssParallelRangeReader;
 import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
@@ -54,6 +55,9 @@ public class HadoopFileIO implements RapidsFileIO {
         if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
                 RapidsInputFiles.isGCSPerfEnabled()) {
             return GCSInputFile.create(path, hadoopConf.value());
+        }
+        if ("oss".equals(scheme) && OssParallelRangeReader.isEnabled(hadoopConf.value())) {
+            return HadoopInputFile.createWithParallelReads(path, hadoopConf.value());
         }
         return HadoopInputFile.create(path, hadoopConf.value());
     }

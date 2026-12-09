@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.fileio.hadoop;
 
 import ai.rapids.cudf.HostMemoryBuffer;
+import com.nvidia.spark.rapids.fileio.OssParallelRangeReader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import org.apache.hadoop.conf.Configuration;
@@ -36,21 +37,31 @@ import java.util.OptionalLong;
  */
 public class HadoopInputFile implements RapidsInputFile {
     private static final String PARQUET_READ_ALLOCATION_SIZE = "parquet.read.allocation.size";
-
     private final Path filePath;
     private final FileSystem fs;
     private final int copyBufferSize;
+    private final boolean parallelReads;
 
     public static HadoopInputFile create(Path filePath, Configuration conf) throws IOException {
+        return create(filePath, conf, false);
+    }
+
+    public static HadoopInputFile createWithParallelReads(Path filePath, Configuration conf)
+            throws IOException {
+        return create(filePath, conf, true);
+    }
+
+    private static HadoopInputFile create(Path filePath, Configuration conf, boolean parallelReads)
+            throws IOException {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(conf, "Hadoop conf can't be null");
         FileSystem fs = filePath.getFileSystem(conf);
         int copyBufferSize = conf.getInt(PARQUET_READ_ALLOCATION_SIZE,
                 RapidsInputFile.DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE);
-        return new HadoopInputFile(filePath, fs, copyBufferSize);
+        return new HadoopInputFile(filePath, fs, copyBufferSize, parallelReads);
     }
 
-    private HadoopInputFile(Path filePath, FileSystem fs, int copyBufferSize) {
+    private HadoopInputFile(Path filePath, FileSystem fs, int copyBufferSize, boolean parallelReads) {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(fs, "FileSystem can't be null");
         if (copyBufferSize <= 0) {
@@ -59,6 +70,7 @@ public class HadoopInputFile implements RapidsInputFile {
         this.filePath = filePath;
         this.fs = fs;
         this.copyBufferSize = copyBufferSize;
+        this.parallelReads = parallelReads;
     }
 
     @Override
@@ -87,19 +99,12 @@ public class HadoopInputFile implements RapidsInputFile {
         if (copyRanges.isEmpty()) {
             return;
         }
-        byte[] copyBuffer = new byte[getCopyBufferAllocationSize(copyRanges, copyBufferSize)];
-        RapidsInputFile.readVectoredUsingCopyBuffer(this, output, copyRanges, copyBuffer);
-    }
-
-    static int getCopyBufferAllocationSize(
-            List<RapidsInputFile.CopyRange> copyRanges, int copyBufferSize) {
-        long maxRangeLength = 0;
-        for (RapidsInputFile.CopyRange copyRange : copyRanges) {
-            maxRangeLength = Math.max(maxRangeLength, copyRange.getLength());
-            if (maxRangeLength >= copyBufferSize) {
-                return copyBufferSize;
-            }
+        if (parallelReads && OssParallelRangeReader.tryRead(this, output, copyRanges,
+                copyBufferSize)) {
+            return;
         }
-        return (int) maxRangeLength;
+        int bufferSize = OssParallelRangeReader.getCopyBufferAllocationSize(copyRanges, copyBufferSize);
+        byte[] copyBuffer = new byte[bufferSize];
+        RapidsInputFile.readVectoredUsingCopyBuffer(this, output, copyRanges, copyBuffer);
     }
 }
