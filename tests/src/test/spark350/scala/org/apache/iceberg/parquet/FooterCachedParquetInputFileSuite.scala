@@ -36,11 +36,22 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.parquet
 
-import java.io.{ByteArrayInputStream, EOFException}
+import java.io.{ByteArrayInputStream, EOFException, IOException}
+import java.nio.file.Files
+import java.util.{Collections, OptionalLong}
 
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
+import org.apache.iceberg.hadoop.HadoopInputFile
+import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{ParquetFileWriter,
+  ParquetWriter => ShadedParquetWriter}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.util.HadoopOutputFile
 import org.apache.iceberg.shaded.org.apache.parquet.io.{DelegatingSeekableInputStream, InputFile,
   SeekableInputStream}
+import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.scalatest.funsuite.AnyFunSuite
 
 class FooterCachedParquetInputFileSuite extends AnyFunSuite {
@@ -67,8 +78,8 @@ class FooterCachedParquetInputFileSuite extends AnyFunSuite {
   }
 
   test("footer reads keep file-relative offsets without opening the delegate") {
-    val underlying = new CountingInputFile
-    val input = new FooterCachedParquetInputFile(underlying, 6L, Array[Byte](4, 5, 6))
+    val input = new FooterCachedParquetInputFile(
+      fail("A cached footer should not resolve the underlying input"), 6L, Array[Byte](4, 5, 6))
     withResource(input.newStream()) { stream =>
       stream.seek(4L)
       assert(stream.getPos == 4L)
@@ -76,7 +87,6 @@ class FooterCachedParquetInputFileSuite extends AnyFunSuite {
       assert(stream.read() == 6)
       assert(stream.read() == -1)
     }
-    assert(underlying.opens == 0)
   }
 
   test("a read across the cached tail boundary uses both sources on one stream") {
@@ -93,5 +103,43 @@ class FooterCachedParquetInputFileSuite extends AnyFunSuite {
     }
     assert(underlying.opens == 1)
     assert(underlying.closes == 1)
+  }
+
+  test("closing the cached stream prevents it from reopening the object") {
+    val underlying = new CountingInputFile
+    val input = new FooterCachedParquetInputFile(underlying, 6L, Array[Byte](4, 5, 6))
+    val stream = input.newStream()
+    withResource(stream) { opened =>
+      assert(opened.read() == 1)
+    }
+    stream.close()
+    intercept[IOException] { stream.read() }
+    intercept[IOException] { stream.seek(0L) }
+    assert(underlying.opens == 1)
+    assert(underlying.closes == 1)
+  }
+
+  test("a footer cache miss uses the original Hadoop input and actual file length") {
+    val localFile = Files.createTempFile("iceberg-footer-fallback", ".parquet")
+    try {
+      val conf = new Configuration
+      val path = new Path(localFile.toUri)
+      val schema = MessageTypeParser.parseMessageType("message test { optional int32 a; }")
+      val writer = new ParquetFileWriter(HadoopOutputFile.fromPath(path, conf), schema,
+        ParquetFileWriter.Mode.OVERWRITE, ShadedParquetWriter.DEFAULT_BLOCK_SIZE,
+        ShadedParquetWriter.MAX_PADDING_SIZE_DEFAULT)
+      writer.start()
+      writer.end(Collections.emptyMap[String, String]())
+      val original = HadoopInputFile.fromPath(path, conf)
+      // The optimized adapter cannot parse a footer from this length. The stock reader can.
+      val input = new IcebergInputFile(original, OptionalLong.of(1L))
+      withResource(GpuParquetIO.openReaderWithCachedTail(
+          input, path, ParquetReadOptions.builder().build(), Map.empty)) { reader =>
+        assert(reader.getFileMetaData.getSchema == schema)
+      }
+    } finally {
+      val path = new Path(localFile.toUri)
+      path.getFileSystem(new Configuration).delete(path, false)
+    }
   }
 }

@@ -16,7 +16,7 @@
 
 package org.apache.iceberg.parquet
 
-import java.io.{EOFException, InputStream}
+import java.io.{EOFException, IOException, InputStream}
 
 import scala.util.control.NonFatal
 
@@ -65,9 +65,8 @@ object GpuParquetIO extends Logging {
       filePath: Path,
       options: ParquetReadOptions,
       metrics: Map[String, GpuMetric]): ParquetFileReader = {
-    val underlying = file(inputFile)
     val length = inputFile.getKnownLength.getAsLong
-    val cachedInput = try {
+    val cachedReader = try {
       ParquetFooterUtils.getOrCacheFooterBuffer(inputFile, metrics,
           ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath)).flatMap { footer =>
         withResource(footer) { buffer =>
@@ -77,7 +76,9 @@ object GpuParquetIO extends Logging {
           } else {
             val tail = new Array[Byte](tailLength.toInt)
             buffer.getBytes(tail, 0, ParquetFileWriter.MAGIC.length, tail.length)
-            Some(new FooterCachedParquetInputFile(underlying, length, tail))
+            val cached = new FooterCachedParquetInputFile(
+              file(inputFile.getDelegate), length, tail)
+            Some(ParquetFileReader.open(cached, options))
           }
         }
       }
@@ -86,24 +87,31 @@ object GpuParquetIO extends Logging {
         logDebug(s"Could not use the cached Iceberg Parquet footer for $filePath", e)
         None
     }
-    ParquetFileReader.open(cachedInput.getOrElse(underlying), options)
+    // Without a cached footer, use Iceberg's original input adapter and filesystem length.
+    // In particular, the Hadoop adapter opens the path returned by FileStatus.
+    cachedReader.getOrElse(ParquetFileReader.open(file(inputFile.getDelegate), options))
   }
 }
 
 /** Serves the footer at its original offsets and opens the object only for other reads. */
 private[parquet] final class FooterCachedParquetInputFile(
-    underlying: ShadedInputFile,
+    underlying: => ShadedInputFile,
     length: Long,
     tail: Array[Byte]) extends ShadedInputFile {
   private val tailStart = length - tail.length
+  private lazy val uncachedFile = underlying
 
   override def getLength: Long = length
 
   override def newStream(): SeekableInputStream = {
     val input = new TailCachedStream
     new DelegatingSeekableInputStream(input) {
-      override def getPos: Long = input.position
+      override def getPos: Long = {
+        input.checkOpen()
+        input.position
+      }
       override def seek(offset: Long): Unit = {
+        input.checkOpen()
         if (offset < 0 || offset > length) {
           throw new EOFException(s"Invalid Parquet file position $offset")
         }
@@ -115,6 +123,7 @@ private[parquet] final class FooterCachedParquetInputFile(
   private final class TailCachedStream extends InputStream {
     var position: Long = 0L
     private var remote: SeekableInputStream = _
+    private var closed = false
     private val oneByte = new Array[Byte](1)
 
     override def read(): Int = {
@@ -122,6 +131,7 @@ private[parquet] final class FooterCachedParquetInputFile(
     }
 
     override def read(bytes: Array[Byte], offset: Int, count: Int): Int = {
+      checkOpen()
       if (offset < 0 || count < 0 || offset > bytes.length - count) {
         throw new IndexOutOfBoundsException
       }
@@ -137,7 +147,7 @@ private[parquet] final class FooterCachedParquetInputFile(
         size
       } else {
         if (remote == null) {
-          remote = underlying.newStream()
+          remote = uncachedFile.newStream()
         }
         if (remote.getPos != position) {
           remote.seek(position)
@@ -151,9 +161,19 @@ private[parquet] final class FooterCachedParquetInputFile(
     }
 
     override def close(): Unit = {
-      if (remote != null) {
-        remote.close()
+      if (!closed) {
+        closed = true
+        val stream = remote
         remote = null
+        if (stream != null) {
+          stream.close()
+        }
+      }
+    }
+
+    def checkOpen(): Unit = {
+      if (closed) {
+        throw new IOException("Parquet input stream is closed")
       }
     }
   }
