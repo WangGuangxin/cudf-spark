@@ -20,7 +20,9 @@ import java.util.{Map => JMap}
 
 import com.nvidia.spark.rapids.{DateTimeRebaseMode, ExtraInfo, GpuColumnVector, SingleDataBlockInfo}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import com.nvidia.spark.rapids.parquet._
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.types.StructType
@@ -58,6 +60,7 @@ class GpuCoalescingIcebergParquetReader(
   private def createParquetReader() = {
     val multiFileConf = conf.threadConf.asInstanceOf[MultiFile]
     val hasFilePathMetadata = multiFileConf.hasFilePathMetadata
+    val inputFilesByPath = files.iterator.map(f => f.path -> f.file).toMap
     val clippedBlocks = files.map(f => (f, super.filterParquetBlocks(f, conf.expectedSchema)))
       .flatMap {
         case (file, (info, shadedFileReadSchema)) =>
@@ -107,6 +110,9 @@ class GpuCoalescingIcebergParquetReader(
       false, // ignoreCorruptFiles
       false) // useFieldId
       {
+      override protected def inputFileForDataRead(path: Path): RapidsInputFile =
+        inputFilesByPath(path)
+
       override def checkIfNeedToSplitDataBlock(currentBlockInfo: SingleDataBlockInfo,
           nextBlockInfo: SingleDataBlockInfo): Boolean = {
         if (currentBlockInfo.filePath == nextBlockInfo.filePath) {

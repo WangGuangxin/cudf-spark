@@ -1680,6 +1680,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
   val PARQUET_META_SIZE: Long = 4 + 4 + 4
 
   def fileIO: RapidsFileIO
+  protected def inputFileForDataRead(path: Path): RapidsInputFile = fileIO.newInputFile(path)
   // Configuration
 
   def conf: Configuration
@@ -1842,7 +1843,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       realStartOffset: Long,
       metrics: Map[String, GpuMetric]): Seq[BlockMetaData] = {
     val startPos = out.getPos
-    val inputFile = fileIO.newInputFile(filePath)
+    val inputFile = inputFileForDataRead(filePath)
     val remoteItems = new ArrayBuffer[CopyRange](blocks.length)
     var totalBytesToCopy = 0L
     withResource(new ArrayBuffer[LocalCopy](blocks.length)) { localItems =>
@@ -1873,11 +1874,10 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
   }
 
   private class BufferedFileInput(
-      fileIO: RapidsFileIO,
       filePath: Path,
       blocks: Seq[BlockMetaData],
       metrics: Map[String, GpuMetric]) extends InputStream {
-    private[this] val in = fileIO.newInputFile(filePath).open()
+    private[this] val in = inputFileForDataRead(filePath).open()
     private[this] val buffer: Array[Byte] = new Array[Byte](copyBufferSize)
     private[this] var bufferSize: Int = 0
     private[this] var bufferFilePos: Long = in.getPos
@@ -2014,7 +2014,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       compressCfg: CpuCompressionConfig): Seq[BlockMetaData] = {
     val outStartPos = out.getPos
     val writeTime = metrics.getOrElse(WRITE_BUFFER_TIME, NoopMetric)
-    withResource(new BufferedFileInput(fileIO, filePath, blocks, metrics)) { in =>
+    withResource(new BufferedFileInput(filePath, blocks, metrics)) { in =>
       val newBlocks = blocks.map { block =>
         val newColumns = block.getColumns.asScala.map { column =>
           var columnTotalSize = column.getTotalSize
