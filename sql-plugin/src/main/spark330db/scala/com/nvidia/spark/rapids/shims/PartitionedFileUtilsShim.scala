@@ -32,6 +32,8 @@ object PartitionedFileUtilsShim {
       start: Long,
       length: Long): PartitionedFile = PartitionedFile(partitionValues, filePath, start, length)
 
+  def fileSize(pf: PartitionedFile): Long = 0L
+
   def withNewLocations(pf: PartitionedFile, locations: Seq[String]): PartitionedFile = {
     pf.copy(locations = locations)
   }

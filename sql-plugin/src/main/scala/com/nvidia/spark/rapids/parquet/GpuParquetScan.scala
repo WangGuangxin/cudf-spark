@@ -45,7 +45,7 @@ import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import com.nvidia.spark.rapids.parquet.ParquetPartitionReader.{LocalCopy, PARQUET_MAGIC}
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuParquetCrypto, GpuTypeShims,
-  ParquetVariantShims, ShimFilePartitionReaderFactory, SparkShimImpl}
+  ParquetVariantShims, PartitionedFileUtilsShim, ShimFilePartitionReaderFactory, SparkShimImpl}
 import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetLegacyNanoAsLongShims, ParquetSchemaClipShims, ParquetStringPredShims}
 import org.apache.commons.io.output.{CountingOutputStream, NullOutputStream}
 import org.apache.hadoop.conf.Configuration
@@ -628,12 +628,13 @@ protected case class GpuParquetFileFilterHandler(
 
   private def getFooterBuffer(
       fileIO: RapidsFileIO,
+      file: PartitionedFile,
       filePath: Path,
       conf: Configuration,
       metrics: Map[String, GpuMetric]): HostMemoryBuffer = {
     val inputFile = fileIO.newInputFile(filePath)
     withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        readFooterBuffer(fileIO, filePath, conf))) { hmb =>
+        readFooterBuffer(fileIO, inputFile, file, filePath, conf))) { hmb =>
       // buffer includes header and trailing length and magic, stripped here
       hmb.slice(MAGIC.length, hmb.getLength - Integer.BYTES - MAGIC.length)
     }
@@ -641,6 +642,24 @@ protected case class GpuParquetFileFilterHandler(
 
   private def readFooterBuffer(
       fileIO: RapidsFileIO,
+      inputFile: RapidsInputFile,
+      file: PartitionedFile,
+      filePath: Path,
+      conf: Configuration): HostMemoryBuffer = {
+    metrics.getOrElse(PARQUET_FOOTER_IO_TIME, NoopMetric).ns {
+      if (fileIO.isInstanceOf[HadoopFileIO] && filePath.toUri.getScheme == "oss") {
+        ParquetFooterUtils.readFooterWithPlannedSize(inputFile,
+          PartitionedFileUtilsShim.fileSize(file))
+          .getOrElse(readFooterBufUsingHadoop(inputFile, filePath))
+      } else {
+        readFooterBufferUsingFileIO(fileIO, inputFile, filePath, conf)
+      }
+    }
+  }
+
+  private def readFooterBufferUsingFileIO(
+      fileIO: RapidsFileIO,
+      inputFile: RapidsInputFile,
       filePath: Path,
       conf: Configuration): HostMemoryBuffer = {
     if (fileIO.isInstanceOf[HadoopFileIO]) {
@@ -658,14 +677,15 @@ protected case class GpuParquetFileFilterHandler(
       } else if (result.isDefined && (scheme == "gs" || scheme == "gcs")) {
         taskMetrics.recordPerfioGCSBackendOnce()
       }
-      result.getOrElse(readFooterBufUsingHadoop(fileIO, filePath))
+      result.getOrElse(readFooterBufUsingHadoop(inputFile, filePath))
     } else {
-      readFooterBufUsingHadoop(fileIO, filePath)
+      readFooterBufUsingHadoop(inputFile, filePath)
     }
   }
 
-  private def readFooterBufUsingHadoop(fileIO: RapidsFileIO, filePath: Path): HostMemoryBuffer = {
-    val inputFile = fileIO.newInputFile(filePath)
+  private def readFooterBufUsingHadoop(
+      inputFile: RapidsInputFile,
+      filePath: Path): HostMemoryBuffer = {
     // Much of this code came from the parquet_mr projects ParquetFileReader, and was modified
     // to match our needs.
     val fileLen = inputFile.getLength
@@ -724,7 +744,7 @@ protected case class GpuParquetFileFilterHandler(
       readDataSchema: StructType,
       filePath: Path): ParquetFooter = {
     val footerSchema = convertToFooterSchema(readDataSchema)
-    val footerBuffer = getFooterBuffer(fileIO, filePath, conf, metrics)
+    val footerBuffer = getFooterBuffer(fileIO, file, filePath, conf, metrics)
     withResource(footerBuffer) { footerBuffer =>
       NvtxRegistry.PARQUET_PARSE_FILTER_FOOTER {
         // In the future, if we know we're going to read the entire file,
@@ -751,7 +771,7 @@ protected case class GpuParquetFileFilterHandler(
     NvtxRegistry.PARQUET_READ_FOOTER {
       val inputFile = fileIO.newInputFile(filePath)
       withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-          readFooterBuffer(fileIO, filePath, conf))) { hmb =>
+          readFooterBuffer(fileIO, inputFile, file, filePath, conf))) { hmb =>
         ParquetFileReader.readFooter(new HMBInputFile(hmb),
           ParquetMetadataConverter.range(file.start, file.start + file.length))
       }

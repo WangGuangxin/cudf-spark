@@ -421,6 +421,8 @@ case class GpuFileSourceScanExec(
           bf += "numPartedFiles" -> createMetric(DEBUG_LEVEL, "number of PartitionedFiles")
         }
         if (relation.fileFormat.isInstanceOf[GpuReadParquetFileFormat]) {
+          bf += PARQUET_FOOTER_IO_TIME ->
+            createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_PARQUET_FOOTER_IO_TIME)
           // Track the actual data size read from the file system, excluding data being pruned
           // by meta-level pruning.
           bf += "readBufferSize" -> createSizeMetric(DEBUG_LEVEL, "size of read buffer")

@@ -89,6 +89,7 @@ class GpuMetricFactory(metricsConf: MetricsLevel, context: SparkContext) {
 
 object GpuMetric extends Logging {
   // Metric names.
+  val PARQUET_FOOTER_IO_TIME = "parquetFooterIoTime"
   val BUFFER_TIME = "bufferTime"
   val BUFFER_TIME_BUBBLE = "bufferTimeBubble"
   val SCAN_TIME = "scanTime"
@@ -187,6 +188,7 @@ object GpuMetric extends Logging {
   val DESCRIPTION_NUM_TASKS_FALL_BACKED = "number of sort fallback tasks"
   val DESCRIPTION_NUM_TASKS_REPARTITIONED = "number of tasks repartitioned for agg"
   val DESCRIPTION_NUM_TASKS_SKIPPED_AGG = "number of tasks skipped aggregation"
+  val DESCRIPTION_PARQUET_FOOTER_IO_TIME = "Parquet footer filesystem read time"
   val DESCRIPTION_READ_FS_TIME = "time to read fs data"
   val DESCRIPTION_WRITE_BUFFER_TIME = "time to write data to buffer"
   val DESCRIPTION_FILECACHE_FOOTER_HITS = "cached footer hits"

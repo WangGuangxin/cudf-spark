@@ -16,12 +16,14 @@
 
 package com.nvidia.spark.rapids.parquet
 
+import java.io.EOFException
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Arrays
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{GpuMetric, NoopMetric, NvtxRegistry, PerfIO, RapidsConf}
-import com.nvidia.spark.rapids.Arm.closeOnExcept
+import com.nvidia.spark.rapids.{GpuMetric, HostAlloc, NoopMetric, NvtxRegistry, PerfIO, RapidsConf}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import org.apache.hadoop.fs.Path
@@ -36,6 +38,7 @@ import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
  */
 object ParquetFooterUtils {
   val FooterLengthSize: Int = java.lang.Integer.BYTES
+  private val InitialTailSize = 16 * 1024
   private val ParquetMagicEncrypted = "PARE".getBytes(StandardCharsets.US_ASCII)
 
   def verifyParquetMagic(filePath: Path, magic: Array[Byte]): Unit = {
@@ -69,6 +72,59 @@ object ParquetFooterUtils {
         s"the file: $idx")
     }
     idx
+  }
+
+  /**
+   * Use the size from Spark's file listing to read the footer and its trailer together. If the
+   * footer is larger than the first read, keep the bytes already fetched and read only its prefix.
+   * On an invalid trailer or a short read, let the caller retry with the current filesystem size.
+   */
+  private[rapids] def readFooterWithPlannedSize(
+      inputFile: RapidsInputFile,
+      fileSize: Long): Option[HostMemoryBuffer] = {
+    val trailerSize = FooterLengthSize + MAGIC.length
+    if (fileSize < MAGIC.length + trailerSize) {
+      None
+    } else {
+      try {
+        NvtxRegistry.PARQUET_READ_FOOTER_BYTES {
+          val tailSize = math.min(fileSize, InitialTailSize.toLong).toInt
+          withResource(HostAlloc.alloc(tailSize, preferPinned = false)) { tail =>
+            withResource(inputFile.open()) { stream =>
+              stream.seek(fileSize - tailSize)
+              tail.copyFromStream(0, stream, tailSize)
+            }
+            val trailerOffset = tailSize - trailerSize
+            val footerSize = tail.asByteBuffer(trailerOffset, FooterLengthSize)
+              .order(ByteOrder.LITTLE_ENDIAN).getInt()
+            val magic = readBytesFromBuffer(tail, tailSize - MAGIC.length, MAGIC.length)
+            if (!Arrays.equals(magic, MAGIC) || footerSize <= 0 ||
+                footerSize.toLong > fileSize - trailerSize - MAGIC.length) {
+              None
+            } else {
+              val footerAndTrailerSize = footerSize.toLong + trailerSize
+              val suffixSize = math.min(footerAndTrailerSize, tailSize.toLong)
+              val prefixSize = footerAndTrailerSize - suffixSize
+              val out = HostAlloc.alloc(MAGIC.length + footerAndTrailerSize, preferPinned = false)
+              closeOnExcept(out) { _ =>
+                out.setBytes(0, MAGIC, 0, MAGIC.length)
+                if (prefixSize > 0) {
+                  withResource(inputFile.open()) { stream =>
+                    stream.seek(fileSize - footerAndTrailerSize)
+                    out.copyFromStream(MAGIC.length, stream, prefixSize)
+                  }
+                }
+                out.copyFromHostBuffer(
+                  MAGIC.length + prefixSize, tail, tailSize - suffixSize, suffixSize)
+                Some(out)
+              }
+            }
+          }
+        }
+      } catch {
+        case _: EOFException => None
+      }
+    }
   }
 
   /**
