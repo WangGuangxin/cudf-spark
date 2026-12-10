@@ -41,6 +41,7 @@ public class HadoopInputFile implements RapidsInputFile {
     private final FileSystem fs;
     private final int copyBufferSize;
     private final boolean parallelReads;
+    private final OssDirectRangeReader ossReader;
 
     public static HadoopInputFile create(Path filePath, Configuration conf) throws IOException {
         return create(filePath, conf, false);
@@ -71,6 +72,7 @@ public class HadoopInputFile implements RapidsInputFile {
         this.fs = fs;
         this.copyBufferSize = copyBufferSize;
         this.parallelReads = parallelReads;
+        this.ossReader = parallelReads ? OssDirectRangeReader.create(fs, filePath) : null;
     }
 
     @Override
@@ -97,6 +99,9 @@ public class HadoopInputFile implements RapidsInputFile {
     public void readVectored(HostMemoryBuffer output, List<RapidsInputFile.CopyRange> copyRanges)
             throws IOException {
         if (copyRanges.isEmpty()) {
+            return;
+        }
+        if (ossReader != null && ossReader.tryRead(output, copyRanges)) {
             return;
         }
         if (parallelReads && OssParallelRangeReader.tryRead(this, output, copyRanges,

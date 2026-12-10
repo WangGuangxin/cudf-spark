@@ -19,13 +19,14 @@ package com.nvidia.spark.rapids.parquet
 import java.io.EOFException
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
-import java.util.Arrays
+import java.util.{Arrays, Collections}
 
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{GpuMetric, HostAlloc, NoopMetric, NvtxRegistry, PerfIO, RapidsConf}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 
@@ -90,10 +91,8 @@ object ParquetFooterUtils {
         NvtxRegistry.PARQUET_READ_FOOTER_BYTES {
           val tailSize = math.min(fileSize, InitialTailSize.toLong).toInt
           withResource(HostAlloc.alloc(tailSize, preferPinned = false)) { tail =>
-            withResource(inputFile.open()) { stream =>
-              stream.seek(fileSize - tailSize)
-              tail.copyFromStream(0, stream, tailSize)
-            }
+            inputFile.readVectored(tail,
+              Collections.singletonList(new CopyRange(fileSize - tailSize, tailSize, 0)))
             val trailerOffset = tailSize - trailerSize
             val footerSize = tail.asByteBuffer(trailerOffset, FooterLengthSize)
               .order(ByteOrder.LITTLE_ENDIAN).getInt()
@@ -109,10 +108,8 @@ object ParquetFooterUtils {
               closeOnExcept(out) { _ =>
                 out.setBytes(0, MAGIC, 0, MAGIC.length)
                 if (prefixSize > 0) {
-                  withResource(inputFile.open()) { stream =>
-                    stream.seek(fileSize - footerAndTrailerSize)
-                    out.copyFromStream(MAGIC.length, stream, prefixSize)
-                  }
+                  inputFile.readVectored(out, Collections.singletonList(
+                    new CopyRange(fileSize - footerAndTrailerSize, prefixSize, MAGIC.length)))
                 }
                 out.copyFromHostBuffer(
                   MAGIC.length + prefixSize, tail, tailSize - suffixSize, suffixSize)
