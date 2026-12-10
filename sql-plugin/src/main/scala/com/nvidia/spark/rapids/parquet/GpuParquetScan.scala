@@ -53,6 +53,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
+import org.apache.parquet.filter2.compat.{FilterCompat, RowGroupFilter}
 import org.apache.parquet.filter2.predicate.FilterApi
 import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
@@ -877,12 +878,24 @@ protected case class GpuParquetFileFilterHandler(
 
       val blocks = if (pushedFilters.isDefined) {
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
-          // Use the ParquetFileReader to perform dictionary-level filtering
-          ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          //noinspection ScalaDeprecation
-          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
-            parquetReader.getRowGroups
+          val dictionaryFilter = conf.getBoolean(ParquetInputFormat.DICTIONARY_FILTERING_ENABLED,
+            true)
+          val bloomFilter = conf.getBoolean(ParquetInputFormat.BLOOM_FILTERING_ENABLED, true)
+          if (!dictionaryFilter && !bloomFilter) {
+            if (conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)) {
+              RowGroupFilter.filterRowGroups(
+                FilterCompat.get(pushedFilters.get), footer.getBlocks, fileSchema)
+            } else {
+              footer.getBlocks
+            }
+          } else {
+            // Dictionary and bloom filtering may read pages beyond the footer.
+            ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
+            //noinspection ScalaDeprecation
+            withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+              footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+              parquetReader.getRowGroups
+            }
           }
         }
       } else {
