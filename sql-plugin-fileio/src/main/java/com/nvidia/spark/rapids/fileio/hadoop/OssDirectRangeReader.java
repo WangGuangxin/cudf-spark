@@ -36,6 +36,8 @@ import java.util.logging.Logger;
 final class OssDirectRangeReader {
     private static final String ALIYUN_FS =
             "org.apache.hadoop.fs.aliyun.oss.AliyunOSSFileSystem";
+    private static final String ADB_SPARK_OSS_FS =
+            "org.apache.hadoop.fs.aliyun.oss.AdbSparkOSSFileSystem";
     private static final Logger LOG = Logger.getLogger(OssDirectRangeReader.class.getName());
     private static final AtomicBoolean REPORTED = new AtomicBoolean();
     private static final ClassValue<Optional<RangeMethods>> METHODS =
@@ -43,7 +45,8 @@ final class OssDirectRangeReader {
                 @Override
                 protected Optional<RangeMethods> computeValue(Class<?> fsClass) {
                     for (Class<?> type = fsClass; type != null; type = type.getSuperclass()) {
-                        if (ALIYUN_FS.equals(type.getName())) {
+                        if (ALIYUN_FS.equals(type.getName())
+                                || ADB_SPARK_OSS_FS.equals(type.getName())) {
                             try {
                                 Method getStore = type.getMethod("getStore");
                                 Method retrieve = getStore.getReturnType().getMethod(
