@@ -355,7 +355,8 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
   val FILE_IO_IMPL = conf(FileIOConfig.IMPL_KEY)
     .doc("RapidsFileIO implementation for GPU Parquet and ORC reads, writes through the GPU " +
       "file-format writer, and OSS Delta Lake deletion-vector reads with pushdown enabled " +
-      "(does not apply to CSV, JSON, Avro, Hive delimited text, or Iceberg). Supply a class " +
+      "(does not apply to CSV, JSON, Avro, or Hive delimited text). The built-in OssFileIO " +
+      "route also enables range reads on Hadoop-backed OSS Iceberg input files. Supply a class " +
       "with a public java.util.Map constructor, HadoopFileIO, or ResolvingRapidsFileIO for " +
       "per-scheme selection. Each implementation receives the string options under its own " +
       "prefix. See the [configuration examples](../design/configurable_rapids_fileio.md).")

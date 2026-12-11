@@ -104,6 +104,9 @@ When Spark supplies the file length, the tail read can use it to locate the requ
 The Hadoop stream handles reads when the connector's range API is unavailable, and the Hadoop
 filesystem creates task output files. Unconfigured schemes use the resolver's Hadoop delegate.
 
+This route also enables exact reads for GPU Iceberg scans when the table supplies an unencrypted
+Hadoop-backed OSS input file. Iceberg uses the table's `FileIO` and filesystem credentials.
+
 ### From planning to file access, lifecycle, and thread safety
 
 1. When the driver plans a scan or prepares a write, it captures the session settings in
@@ -159,10 +162,10 @@ filesystem creates task output files. Unconfigured schemes use the resolver's Ha
   `HadoopFileIO` (and any `HadoopFileIO`-internal input-file providers such as #17009). Unconfigured
   schemes fall back to `HadoopFileIO`, where follow-up #17200 builds on this configuration
   framework.
-- **Iceberg tables.** Iceberg table I/O is outside this proposal. GPU reads and writes wrap
-  `Table.io()` in `IcebergFileIO` and use the table's storage settings, including any credentials
-  supplied by the catalog. An Iceberg table and a direct Parquet scan can therefore use different
-  clients for the same URI scheme in one session.
+- **Iceberg tables.** GPU reads and writes wrap `Table.io()` in `IcebergFileIO` and use the table's
+  storage settings, including credentials supplied by the catalog. The built-in OSS route enables
+  range reads on compatible Iceberg inputs. An Iceberg table and a direct Parquet scan can use
+  different clients for the same URI scheme in one session.
 - **Filtered Parquet scans.** The existing Parquet dictionary and Bloom filter pruning path
   reuses the parsed footer and opens the file through Hadoop. The configured Hadoop filesystem
   must therefore support those reads even when a custom FileIO serves the data and footer reads.

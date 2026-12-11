@@ -17,22 +17,26 @@
 package com.nvidia.spark.rapids.fileio.hadoop;
 
 import ai.rapids.cudf.HostMemoryBuffer;
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 
 /** Uses the installed Hadoop Aliyun connector's authenticated store for exact ranged GETs. */
-final class OssDirectRangeReader {
+public final class OssDirectRangeReader {
     private static final String ALIYUN_FS =
             "org.apache.hadoop.fs.aliyun.oss.AliyunOSSFileSystem";
     private static final String ADB_SPARK_OSS_FS =
@@ -77,7 +81,7 @@ final class OssDirectRangeReader {
     }
 
     @SuppressWarnings("deprecation")
-    static OssDirectRangeReader create(FileSystem fs, Path path) {
+    public static OssDirectRangeReader create(FileSystem fs, Path path) {
         Optional<RangeMethods> api = METHODS.get(fs.getClass());
         if (!api.isPresent()) {
             return null;
@@ -102,7 +106,55 @@ final class OssDirectRangeReader {
         return null;
     }
 
-    boolean tryRead(HostMemoryBuffer output, CopyRange range) throws IOException {
+    /** Converts a tail read to an absolute byte range using the input file's length. */
+    public static void readTail(RapidsInputFile file, long size, HostMemoryBuffer output)
+            throws IOException {
+        Objects.requireNonNull(output, "output");
+        if (size < 0 || size > output.getLength()) {
+            throw new IllegalArgumentException("Invalid destination size for OSS tail read");
+        }
+        if (size == 0) {
+            return;
+        }
+        long length = file.getLength();
+        if (size > length) {
+            throw new EOFException("Cannot read a tail larger than the OSS object");
+        }
+        file.readVectored(output, Collections.singletonList(new CopyRange(length - size, size, 0)));
+    }
+
+    /** Returns the number of leading ranges handled. The caller reads any remaining ranges. */
+    public static int readRanges(
+            OssDirectRangeReader reader, HostMemoryBuffer output, List<CopyRange> ranges)
+            throws IOException {
+        long outputSize = output.getLength();
+        boolean hasBytesToRead = false;
+        for (CopyRange range : ranges) {
+            long input = range.getInputOffset();
+            long size = range.getLength();
+            long destination = range.getOutputOffset();
+            if (input < 0 || size < 0 || input > Long.MAX_VALUE - size || destination < 0
+                    || size > outputSize - destination) {
+                throw new IllegalArgumentException("Invalid OSS copy range");
+            }
+            hasBytesToRead |= size > 0;
+        }
+        if (!hasBytesToRead) {
+            return ranges.size();
+        }
+        int completed = 0;
+        if (reader != null) {
+            for (CopyRange range : ranges) {
+                if (range.getLength() > 0 && !reader.tryRead(output, range)) {
+                    break;
+                }
+                completed++;
+            }
+        }
+        return completed;
+    }
+
+    private boolean tryRead(HostMemoryBuffer output, CopyRange range) throws IOException {
         long start = range.getInputOffset();
         long length = range.getLength();
         try (InputStream stream = (InputStream) retrieve.invoke(

@@ -20,11 +20,8 @@ import ai.rapids.cudf.HostMemoryBuffer;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 
-import java.io.EOFException;
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 
 /** Uses the Hadoop OSS store for exact ranges and the Hadoop stream as a fallback. */
 final class OssInputFile extends HadoopInputFile {
@@ -37,46 +34,12 @@ final class OssInputFile extends HadoopInputFile {
 
     @Override
     public void readTail(long size, HostMemoryBuffer output) throws IOException {
-        Objects.requireNonNull(output, "output");
-        if (size < 0 || size > output.getLength()) {
-            throw new IllegalArgumentException("Invalid destination size for OSS tail read");
-        }
-        if (size == 0) {
-            return;
-        }
-        long fileLength = getLength();
-        if (size > fileLength) {
-            throw new EOFException("Cannot read a tail larger than the OSS object");
-        }
-        readVectored(output, Collections.singletonList(new CopyRange(fileLength - size, size, 0)));
+        OssDirectRangeReader.readTail(this, size, output);
     }
 
     @Override
     public void readVectored(HostMemoryBuffer output, List<CopyRange> ranges) throws IOException {
-        long outputSize = output.getLength();
-        boolean hasBytesToRead = false;
-        for (CopyRange range : ranges) {
-            long input = range.getInputOffset();
-            long size = range.getLength();
-            long destination = range.getOutputOffset();
-            if (input < 0 || size < 0 || input > Long.MAX_VALUE - size || destination < 0
-                    || size > outputSize - destination) {
-                throw new IllegalArgumentException("Invalid OSS copy range");
-            }
-            hasBytesToRead |= size > 0;
-        }
-        if (!hasBytesToRead) {
-            return;
-        }
-        int completed = 0;
-        if (directReader != null) {
-            for (CopyRange range : ranges) {
-                if (range.getLength() > 0 && !directReader.tryRead(output, range)) {
-                    break;
-                }
-                completed++;
-            }
-        }
+        int completed = OssDirectRangeReader.readRanges(directReader, output, ranges);
         if (completed < ranges.size()) {
             super.readVectored(output, ranges.subList(completed, ranges.size()));
         }

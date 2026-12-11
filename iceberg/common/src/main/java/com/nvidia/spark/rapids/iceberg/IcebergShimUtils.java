@@ -20,6 +20,7 @@ import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.NoopMetric$;
 import com.nvidia.spark.rapids.RapidsConf;
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
+import com.nvidia.spark.rapids.fileio.iceberg.IcebergOssInputFile;
 import com.nvidia.spark.rapids.iceberg.parquet.BaseActionBuildingVisitor;
 import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
 import com.nvidia.spark.rapids.iceberg.parquet.ParquetReadUtils;
@@ -214,7 +215,8 @@ public interface IcebergShimUtils {
      * and bumps the footer-miss counter on every call so dashboards see non-zero activity
      * instead of silently interpreting "all zeros" as "everything was cached". This default
      * is used by 1.6.x / 1.9.x whose shaded {@code ParquetFileReader} has no public API to
-     * inject pre-parsed footer metadata. 1.10.x overrides this to route through
+     * inject pre-parsed footer metadata. Hadoop-backed OSS can supply a cached tail at its
+     * original file offsets. 1.10.x and later override this to route through
      * {@code FileCache} via the 4-arg
      * {@code (InputFile, ParquetMetadata, ParquetReadOptions, SeekableInputStream)}
      * constructor.
@@ -224,6 +226,10 @@ public interface IcebergShimUtils {
             Path filePath,
             ParquetReadOptions options,
             scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
+        if (inputFile instanceof IcebergOssInputFile) {
+            return GpuParquetIO.openOssReader((IcebergOssInputFile) inputFile, filePath,
+                    options, metrics);
+        }
         Option<GpuMetric> opt = metrics.get(GpuMetric.FILECACHE_FOOTER_MISSES());
         GpuMetric missCounter = opt.isDefined() ? opt.get() : NoopMetric$.MODULE$;
         missCounter.$plus$eq(1L);

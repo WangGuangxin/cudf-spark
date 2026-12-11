@@ -32,13 +32,15 @@ import org.scalatest.funsuite.AnyFunSuite
 
 class OssFileIOSuite extends AnyFunSuite {
   test("the OSS route uses the Hadoop job configuration for reads and writes") {
+    val state = AdbSparkOSSFileSystem.reset()
     val conf = new Configuration(false)
     conf.set("fs.oss.impl", classOf[AdbSparkOSSFileSystem].getName)
     conf.setBoolean("fs.oss.impl.disable.cache", true)
     conf.setBoolean("fs.oss.test.job.config", true)
     val config = new FileIOConfig("ResolvingRapidsFileIO", FileIOConfig.IMPL_KEY,
       Map("oss.impl" -> "OssFileIO").asJava)
-    val closesBefore = AdbSparkOSSFileSystem.closeCalls
+    assert(config.usesOssFileIO())
+    val closesBefore = state.closeCalls
     withResource(config.load(conf).asInstanceOf[ResolvingRapidsFileIO]) { io =>
       withResource(HostMemoryBuffer.allocate(4, false)) { output =>
         val path = new Path("oss://bucket/nested/a b.parquet")
@@ -48,40 +50,40 @@ class OssFileIOSuite extends AnyFunSuite {
         assert(file.getLength == 10)
         file.readTail(4, output)
         assert(bytes(output) == "6789")
-        assert(AdbSparkOSSFileSystem.key == "nested/a b.parquet")
-        assert(AdbSparkOSSFileSystem.start == 6 && AdbSparkOSSFileSystem.end == 9)
-        assert(AdbSparkOSSFileSystem.openCalls == 0 && AdbSparkOSSFileSystem.statusCalls == 0)
+        assert(state.key == "nested/a b.parquet")
+        assert(state.start == 6 && state.end == 9)
+        assert(state.openCalls == 0 && state.statusCalls == 0)
 
         file.readVectored(output, Seq(new CopyRange(6, 2, 0), new CopyRange(0, 2, 2)).asJava)
         assert(bytes(output) == "6701")
-        assert(AdbSparkOSSFileSystem.rangeCalls == 3)
+        assert(state.rangeCalls == 3)
 
         val partial = io.newInputFile("oss://bucket/partial", 10)
         partial.readVectored(output, Seq(new CopyRange(0, 2, 2), new CopyRange(6, 2, 0)).asJava)
         assert(bytes(output) == "6701")
-        assert(AdbSparkOSSFileSystem.rangeCalls == 5)
-        assert(AdbSparkOSSFileSystem.openCalls == 1)
+        assert(state.rangeCalls == 5)
+        assert(state.openCalls == 1)
 
         val fallback = io.newInputFile("oss://fallback/object")
         fallback.readTail(4, output)
         assert(bytes(output) == "6789")
-        assert(AdbSparkOSSFileSystem.statusCalls == 1 && AdbSparkOSSFileSystem.openCalls == 2)
-        assert(AdbSparkOSSFileSystem.rangeCalls == 5)
+        assert(state.statusCalls == 1 && state.openCalls == 2)
+        assert(state.rangeCalls == 5)
         assert(fallback.getLastModificationTime.getAsLong == 42)
 
         val broken = io.newInputFile("oss://bucket/read-error", 10)
         val failure = intercept[IOException] { broken.readTail(4, output) }
         assert(failure.getMessage == "OSS read failure")
-        assert(AdbSparkOSSFileSystem.openCalls == 2)
+        assert(state.openCalls == 2)
       }
 
       val taskOutput = new Path("oss://bucket/_temporary/attempt_1/output")
       withResource(io.newOutputFile(taskOutput).create(true))(_.write(42))
-      assert(AdbSparkOSSFileSystem.outputPath == taskOutput)
-      assert(AdbSparkOSSFileSystem.overwrite && AdbSparkOSSFileSystem.written.size() == 1)
+      assert(state.outputPath == taskOutput)
+      assert(state.overwrite && state.written.size() == 1)
 
-      val rangeCalls = AdbSparkOSSFileSystem.rangeCalls
-      val statusCalls = AdbSparkOSSFileSystem.statusCalls
+      val rangeCalls = state.rangeCalls
+      val statusCalls = state.statusCalls
       val parquet = new Path("OSS://bucket/large-footer.parquet")
       val large = io.newInputFile(parquet, AdbSparkOSSFileSystem.PARQUET_LENGTH)
       withResource(ParquetFooterUtils.readFooterBufferFromInputFile(large, parquet)) { footer =>
@@ -89,12 +91,12 @@ class OssFileIOSuite extends AnyFunSuite {
         assert(footer.getLength == footerLength + 12)
         assert(footer.getByte(4) == 42 && footer.getByte(4 + footerLength - 1) == 43)
       }
-      assert(AdbSparkOSSFileSystem.rangeCalls - rangeCalls == 2)
-      assert(AdbSparkOSSFileSystem.start == AdbSparkOSSFileSystem.FOOTER_OFFSET)
-      assert(AdbSparkOSSFileSystem.statusCalls == statusCalls)
-      assert(AdbSparkOSSFileSystem.openCalls == 2)
+      assert(state.rangeCalls - rangeCalls == 2)
+      assert(state.start == AdbSparkOSSFileSystem.FOOTER_OFFSET)
+      assert(state.statusCalls == statusCalls)
+      assert(state.openCalls == 2)
     }
-    assert(AdbSparkOSSFileSystem.closeCalls - closesBefore == 6)
+    assert(state.closeCalls - closesBefore == 6)
   }
 
   private def bytes(buffer: HostMemoryBuffer): String = {

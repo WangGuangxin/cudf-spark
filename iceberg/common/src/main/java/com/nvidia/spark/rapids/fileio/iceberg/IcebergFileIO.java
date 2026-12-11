@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.iceberg.aws.s3.IcebergS3InputFile;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -34,6 +35,7 @@ import java.util.OptionalLong;
  */
 public class IcebergFileIO implements RapidsFileIO {
   private final FileIO delegate;
+  private final boolean ossRangeReads;
 
   /**
    * Constructs an IcebergFileIO with the given Iceberg FileIO delegate.
@@ -43,14 +45,18 @@ public class IcebergFileIO implements RapidsFileIO {
    *                 iceberg table/catalog close.
    */
   public IcebergFileIO(FileIO delegate) {
-    Objects.requireNonNull(delegate, "delegate can't be null");
-    this.delegate = delegate;
+    this(delegate, false);
+  }
+
+  public IcebergFileIO(FileIO delegate, boolean ossRangeReads) {
+    this.delegate = Objects.requireNonNull(delegate, "delegate can't be null");
+    this.ossRangeReads = ossRangeReads;
   }
 
 
   @Override
   public IcebergInputFile newInputFile(String path) throws IOException {
-    return IcebergS3InputFile.maybeCreate(delegate.newInputFile(path), delegate);
+    return wrapInputFile(delegate.newInputFile(path), OptionalLong.empty());
   }
 
   /**
@@ -64,8 +70,17 @@ public class IcebergFileIO implements RapidsFileIO {
     if (length <= 0) {
       throw new IllegalArgumentException("length must be positive");
     }
-    return IcebergS3InputFile.maybeCreate(
-        delegate.newInputFile(path, length), delegate, OptionalLong.of(length));
+    return wrapInputFile(delegate.newInputFile(path, length), OptionalLong.of(length));
+  }
+
+  private IcebergInputFile wrapInputFile(InputFile inputFile, OptionalLong length) {
+    if (ossRangeReads) {
+      IcebergOssInputFile ossFile = IcebergOssInputFile.tryCreate(inputFile, length);
+      if (ossFile != null) {
+        return ossFile;
+      }
+    }
+    return IcebergS3InputFile.maybeCreate(inputFile, delegate, length);
   }
 
   @Override

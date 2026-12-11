@@ -105,6 +105,15 @@ public final class FileIOConfig implements Serializable {
         return impl.equals(OssFileIO.class.getName()) || impl.equals(OssFileIO.class.getSimpleName());
     }
 
+    /** Whether the built-in reader is selected for OSS paths. */
+    public boolean usesOssFileIO() {
+        if (isResolver()) {
+            FileIOConfig route = ResolvingRapidsFileIO.parseRoutes(options).get("oss");
+            return route != null && route.isOss();
+        }
+        return isOss();
+    }
+
     private Constructor<? extends RapidsFileIO> resolveCustomConstructor() {
         if (isHadoop() || isResolver() || isOss()) {
             return null;

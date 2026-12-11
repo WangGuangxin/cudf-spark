@@ -42,18 +42,37 @@ public final class AdbSparkOSSFileSystem extends LocalFileSystem {
     public static final int FOOTER_OFFSET = 12;
     public static final int PARQUET_LENGTH = FOOTER_OFFSET + FOOTER_LENGTH + 8;
     private static final byte[] PARQUET = parquetBytes();
-    public static int statusCalls;
-    public static int openCalls;
-    public static int rangeCalls;
-    public static int closeCalls;
-    public static String key;
-    public static long start;
-    public static long end;
-    public static Path outputPath;
-    public static boolean overwrite;
-    public static ByteArrayOutputStream written;
+    private static final ThreadLocal<State> CURRENT = new ThreadLocal<>();
+
+    public static final class State {
+        public int statusCalls;
+        public int openCalls;
+        public int rangeCalls;
+        public int closeCalls;
+        public String key;
+        public long start;
+        public long end;
+        public Path outputPath;
+        public boolean overwrite;
+        public ByteArrayOutputStream written;
+        public byte[] icebergParquet;
+
+        private byte[] bytes(String object) {
+            if ("large-footer.parquet".equals(object)) {
+                return PARQUET;
+            }
+            return "iceberg.parquet".equals(object) ? icebergParquet : DATA;
+        }
+    }
+
+    public static State reset() {
+        State state = new State();
+        CURRENT.set(state);
+        return state;
+    }
 
     private URI uri;
+    private State state;
 
     private static byte[] parquetBytes() {
         ByteBuffer file = ByteBuffer.allocate(PARQUET_LENGTH).order(ByteOrder.LITTLE_ENDIAN);
@@ -71,6 +90,7 @@ public final class AdbSparkOSSFileSystem extends LocalFileSystem {
         if (!conf.getBoolean("fs.oss.test.job.config", false)) {
             throw new IOException("Missing Hadoop job configuration");
         }
+        state = CURRENT.get();
         super.initialize(URI.create("file:///"), conf);
         uri = URI.create("oss://" + name.getAuthority());
     }
@@ -86,35 +106,42 @@ public final class AdbSparkOSSFileSystem extends LocalFileSystem {
     }
 
     public Store getStore() {
-        return "fallback".equals(uri.getAuthority()) ? null : new Store();
+        return "fallback".equals(uri.getAuthority()) ? null : new Store(state);
     }
 
     public static final class Store {
+        private final State state;
+
+        Store(State state) {
+            this.state = state;
+        }
+
         public InputStream retrieve(String object, long first, long last) throws IOException {
-            rangeCalls++;
-            key = object;
-            start = first;
-            end = last;
+            state.rangeCalls++;
+            state.key = object;
+            state.start = first;
+            state.end = last;
             if ("read-error".equals(object)) {
                 throw new IOException("OSS read failure");
             }
             if ("partial".equals(object) && first > 0) {
                 return null;
             }
-            byte[] data = "large-footer.parquet".equals(object) ? PARQUET : DATA;
+            byte[] data = state.bytes(object);
             return new ByteArrayInputStream(data, (int) first, (int) (last - first + 1));
         }
     }
 
     @Override
     public FileStatus getFileStatus(Path path) {
-        statusCalls++;
-        return new FileStatus(DATA.length, false, 1, 128, 42, path);
+        state.statusCalls++;
+        return new FileStatus(state.bytes(path.getName()).length, false, 1, 128, 42, path);
     }
 
     @Override
     public FSDataInputStream open(Path path, int bufferSize) {
-        openCalls++;
+        state.openCalls++;
+        byte[] data = state.bytes(path.getName());
         return new FSDataInputStream(new FSInputStream() {
             private int pos;
 
@@ -135,7 +162,7 @@ public final class AdbSparkOSSFileSystem extends LocalFileSystem {
 
             @Override
             public int read() {
-                return pos < DATA.length ? DATA[pos++] : -1;
+                return pos < data.length ? data[pos++] : -1;
             }
         });
     }
@@ -143,15 +170,15 @@ public final class AdbSparkOSSFileSystem extends LocalFileSystem {
     @Override
     public FSDataOutputStream create(Path path, FsPermission permission, boolean replace,
             int bufferSize, short replication, long blockSize, Progressable progress) {
-        outputPath = path;
-        overwrite = replace;
-        written = new ByteArrayOutputStream();
-        return new FSDataOutputStream(written, null);
+        state.outputPath = path;
+        state.overwrite = replace;
+        state.written = new ByteArrayOutputStream();
+        return new FSDataOutputStream(state.written, null);
     }
 
     @Override
     public void close() throws IOException {
-        closeCalls++;
+        state.closeCalls++;
         super.close();
     }
 }

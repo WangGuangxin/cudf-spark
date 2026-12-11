@@ -45,11 +45,13 @@ class GpuSparkBatch(
     val hadoopConf = sparkContext.broadcast(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
+    val ossRangeReads = parentScan.rapidsConf.fileIOConfig.usesOssFileIO()
     cpuBatch.planInputPartitions().map { partition =>
       new GpuSparkInputPartition(partition,
         parentScan.rapidsConf,
         hadoopConf,
-        expectedSchemaString)
+        expectedSchemaString,
+        ossRangeReads)
     }
   }
 

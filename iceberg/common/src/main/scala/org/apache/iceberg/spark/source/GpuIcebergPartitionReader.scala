@@ -43,7 +43,7 @@ class GpuIcebergPartitionReader(
   
   private lazy val table = GpuSparkScanAccess.table(task.cpuPartition)
   private lazy val fileIO = table.io()
-  private lazy val rapidsFileIO = new IcebergFileIO(fileIO)
+  private lazy val rapidsFileIO = new IcebergFileIO(fileIO, task.ossRangeReads)
   private lazy val conf = newConf()
   private lazy val (inputFiles, tasks) = collectFiles()
   private lazy val deleteInfoMap =
