@@ -16,8 +16,11 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.{BufferedOutputStream, File, FileOutputStream}
+import java.io.{BufferedOutputStream, ByteArrayOutputStream, File, FileOutputStream}
+import java.nio.ByteBuffer
+import java.nio.channels.WritableByteChannel
 import java.util.Arrays
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import com.nvidia.spark.rapids.Arm.withResource
@@ -797,6 +800,159 @@ class SpillablePartialFileHandleSuite
     withFinishedFileOnlyHandle() { (handle, _) =>
       assertThrows[IllegalStateException] {
         handle.releaseRead()
+      }
+    }
+  }
+
+  private final class RecordingChannel(maxBytesPerWrite: Int = Int.MaxValue)
+      extends WritableByteChannel {
+    private val out = new ByteArrayOutputStream()
+    private var open = true
+    var sawDirectBuffer: Boolean = false
+
+    override def write(src: ByteBuffer): Int = {
+      if (src.isDirect) {
+        sawDirectBuffer = true
+      }
+      val n = math.min(src.remaining(), maxBytesPerWrite)
+      val arr = new Array[Byte](n)
+      src.get(arr)
+      out.write(arr)
+      n
+    }
+
+    override def isOpen: Boolean = open
+    override def close(): Unit = { open = false }
+    def bytes: Array[Byte] = out.toByteArray
+  }
+
+  test("transferTo writes direct ByteBuffer in memory mode and falls back after spill") {
+    val tempFile = File.createTempFile("test-transfer-to-mem-", ".tmp")
+    val payload = Array.tabulate[Byte](128 * 1024)(i => ((i * 31) & 0x7f).toByte)
+    withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 256 * 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.9,
+      spillFile = tempFile)) { handle =>
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+
+      val memChannel = new RecordingChannel()
+      val transferred = handle.transferTo(0L, payload.length.toLong, memChannel)
+      assert(transferred === payload.length.toLong)
+      assert(memChannel.sawDirectBuffer, "memory-backed transferTo should pass a direct buffer")
+      assert(Arrays.equals(memChannel.bytes, payload))
+      assert(handle.transferTo(payload.length.toLong, 16L, memChannel) === -1L)
+      assert(handle.transferTo(0L, 0L, memChannel) === 0L)
+
+      assert(handle.spill() === payload.length.toLong)
+      assert(handle.isSpilled)
+
+      val diskChannel = new RecordingChannel(maxBytesPerWrite = 32 * 1024)
+      var pos = 0L
+      while (pos < payload.length) {
+        val n = handle.transferTo(pos, payload.length - pos, diskChannel)
+        assert(n > 0L)
+        pos += n
+      }
+      assert(Arrays.equals(diskChannel.bytes, payload))
+    }
+  }
+
+  test("transferTo works in FILE_ONLY mode") {
+    val tempFile = File.createTempFile("test-transfer-to-file-", ".tmp")
+    val payload = Array.tabulate[Byte](96 * 1024)(i => ((i * 17) & 0x7f).toByte)
+    withResource(SpillablePartialFileHandle.createFileOnly(tempFile)) { handle =>
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+
+      val channel = new RecordingChannel()
+      var pos = 0L
+      while (pos < payload.length) {
+        val n = handle.transferTo(pos, payload.length - pos, channel)
+        assert(n > 0L)
+        pos += n
+      }
+      assert(Arrays.equals(channel.bytes, payload))
+      assert(handle.transferTo(payload.length.toLong, 10L, channel) === -1L)
+    }
+  }
+
+  test("concurrent readAt and transferTo race safely with spill under read-write lock") {
+    val tempFile = File.createTempFile("test-rwlock-race-", ".tmp")
+    val payload = Array.tabulate[Byte](256 * 1024)(i => ((i * 13) & 0x7f).toByte)
+    withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 512 * 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.9,
+      spillFile = tempFile)) { handle =>
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+
+      val numReaders = 8
+      val startLatch = new CountDownLatch(1)
+      val doneLatch = new CountDownLatch(numReaders + 1)
+      val failure = new AtomicReference[Throwable](null)
+      val pool = Executors.newFixedThreadPool(numReaders + 1)
+      try {
+        for (r <- 0 until numReaders) {
+          pool.submit(new Runnable {
+            override def run(): Unit = {
+              try {
+                startLatch.await()
+                val sliceOff = (r * 16 * 1024).toLong
+                val sliceLen = 64 * 1024
+                val expected = Arrays.copyOfRange(
+                  payload, sliceOff.toInt, sliceOff.toInt + sliceLen)
+                for (_ <- 0 until 20) {
+                  if (r % 2 == 0) {
+                    val ch = new RecordingChannel()
+                    var pos = sliceOff
+                    var rem = sliceLen.toLong
+                    while (rem > 0) {
+                      val n = handle.transferTo(pos, rem, ch)
+                      assert(n > 0)
+                      pos += n
+                      rem -= n
+                    }
+                    assert(Arrays.equals(ch.bytes, expected))
+                  } else {
+                    val buf = new Array[Byte](sliceLen)
+                    val n = handle.readAt(sliceOff, buf, 0, sliceLen)
+                    assert(n === sliceLen)
+                    assert(Arrays.equals(buf, expected))
+                  }
+                }
+              } catch {
+                case t: Throwable => failure.compareAndSet(null, t)
+              } finally {
+                doneLatch.countDown()
+              }
+            }
+          })
+        }
+        pool.submit(new Runnable {
+          override def run(): Unit = {
+            try {
+              startLatch.await()
+              Thread.sleep(5)
+              handle.spill()
+            } catch {
+              case t: Throwable => failure.compareAndSet(null, t)
+            } finally {
+              doneLatch.countDown()
+            }
+          }
+        })
+        startLatch.countDown()
+        assert(doneLatch.await(30, TimeUnit.SECONDS), "concurrent readers and spill timed out")
+        val err = failure.get()
+        if (err != null) {
+          fail("Concurrent read/transferTo vs spill failed", err)
+        }
+        assert(handle.isSpilled)
+      } finally {
+        pool.shutdownNow()
       }
     }
   }

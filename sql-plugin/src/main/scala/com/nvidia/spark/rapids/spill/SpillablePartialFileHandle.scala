@@ -18,7 +18,8 @@ package com.nvidia.spark.rapids.spill
 
 import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, RandomAccessFile}
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
+import java.nio.channels.{FileChannel, WritableByteChannel}
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.util.control.NonFatal
 
@@ -120,7 +121,12 @@ class SpillablePartialFileHandle private (
   private var bufferedInputStream: Option[BufferedInputStream] = None
   private var totalBytesWritten: Long = 0L
 
-  // Random access read state (for concurrent readAt() method)
+  // Guards concurrent host-memory reads against spill()/doClose() releasing `host`.
+  // Lock ordering: always acquire `this.synchronized` before `hostReadWriteLock.writeLock()`;
+  // never acquire `this.synchronized` while holding `hostReadWriteLock.readLock()`.
+  private val hostReadWriteLock = new ReentrantReadWriteLock()
+
+  // Random access read state (for concurrent readAt() / transferTo() methods)
   private var randomAccessFile: Option[RandomAccessFile] = None
   private var fileChannel: Option[FileChannel] = None
 
@@ -446,25 +452,30 @@ class SpillablePartialFileHandle private (
       return readFromFile()
     }
 
-    // Try to read from memory buffer with lock protection
-    synchronized {
-      // Double-check after acquiring lock
+    // Try to read from memory buffer with shared read lock so concurrent readers do not block
+    val readLock = hostReadWriteLock.readLock()
+    readLock.lock()
+    val bytesReadFromMem = try {
       if (spilledToDisk) {
-        // Spilled while waiting for lock, read from file instead
-        // (file is guaranteed to be complete before spilledToDisk is set)
-        return readFromFile()
+        -2
+      } else {
+        host match {
+          case Some(buffer) =>
+            buffer.getBytes(bytes, offset, readPosition, actualLength)
+            readPosition += actualLength
+            actualLength
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
-
-      // Still in memory, read with lock held to prevent concurrent spill
-      host match {
-        case Some(buffer) =>
-          buffer.getBytes(bytes, offset, readPosition, actualLength)
-          readPosition += actualLength
-          actualLength
-        case None =>
-          throw new IllegalStateException(
-            "Host buffer is null but spilledToDisk is false")
-      }
+    } finally {
+      readLock.unlock()
+    }
+    if (bytesReadFromMem == -2) {
+      readFromFile()
+    } else {
+      bytesReadFromMem
     }
   }
 
@@ -474,7 +485,6 @@ class SpillablePartialFileHandle private (
    *
    * This is the primary read interface for this handle, used by:
    * - MultiSegmentInputStream for streaming reads
-   * - MultiSegmentFileRegion for network transfer
    * - nioByteBuffer() for ManagedBuffer interface
    *
    * @param position starting position to read from (0-based)
@@ -515,23 +525,94 @@ class SpillablePartialFileHandle private (
       return readFromFileChannel()
     }
 
-    // Try to read from memory buffer with lock protection
-    synchronized {
-      // Double-check after acquiring lock
+    // Read concurrently under shared read lock (only blocked by spill/close write lock)
+    val readLock = hostReadWriteLock.readLock()
+    readLock.lock()
+    val bytesReadFromMem = try {
       if (spilledToDisk) {
-        // Spilled while waiting for lock, read from file instead
-        return readFromFileChannel()
+        -2
+      } else {
+        host match {
+          case Some(buffer) =>
+            buffer.getBytes(bytes, offset, position, actualLength)
+            actualLength
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
+    } finally {
+      readLock.unlock()
+    }
+    if (bytesReadFromMem == -2) {
+      readFromFileChannel()
+    } else {
+      bytesReadFromMem
+    }
+  }
 
-      // Still in memory, read with lock held to prevent concurrent spill
-      host match {
-        case Some(buffer) =>
-          buffer.getBytes(bytes, offset, position, actualLength)
-          actualLength
-        case None =>
-          throw new IllegalStateException(
-            "Host buffer is null but spilledToDisk is false")
+  /**
+   * Transfer bytes directly from a specific position to a WritableByteChannel without copying
+   * through an intermediate JVM heap byte array.
+   *
+   * - When data is resident in off-heap host memory, writes directly from a direct ByteBuffer
+   *   view of HostMemoryBuffer under a shared read lock.
+   * - When data is in FILE_ONLY mode or spilled to disk, delegates to FileChannel.transferTo
+   *   to preserve zero-copy sendfile transfer.
+   *
+   * @param position starting position to read from (0-based)
+   * @param length maximum number of bytes to transfer
+   * @param target destination channel
+   * @return number of bytes transferred (0 if length == 0 or channel is not writable),
+   *         or -1 if position is out of range / EOF
+   */
+  def transferTo(position: Long, length: Long, target: WritableByteChannel): Long = {
+    if (!writeFinished) {
+      throw new IllegalStateException("Cannot read before write is finished")
+    }
+    require(length >= 0L, s"length must be non-negative: $length")
+
+    if (position < 0L || position >= totalBytesWritten) {
+      return -1L
+    }
+    if (length == 0L) {
+      return 0L
+    }
+
+    val actualLength = math.min(length, totalBytesWritten - position)
+
+    def transferFromFileChannel(): Long = {
+      ensureFileChannelOpen()
+      fileChannel.get.transferTo(position, actualLength, target)
+    }
+
+    if (shouldUseFile || spilledToDisk) {
+      return transferFromFileChannel()
+    }
+
+    val readLock = hostReadWriteLock.readLock()
+    readLock.lock()
+    val writtenFromMem = try {
+      if (spilledToDisk) {
+        -2L
+      } else {
+        host match {
+          case Some(buffer) =>
+            val chunkLen = math.min(actualLength, Int.MaxValue.toLong).toInt
+            val directBuf = buffer.asByteBuffer(position, chunkLen)
+            target.write(directBuf).toLong
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
+    } finally {
+      readLock.unlock()
+    }
+    if (writtenFromMem == -2L) {
+      transferFromFileChannel()
+    } else {
+      writtenFromMem
     }
   }
 
@@ -659,11 +740,17 @@ class SpillablePartialFileHandle private (
         return 0L
       }
 
-      spilledToDisk = true
-      spillCount += 1
-      SpillFramework.removeFromHostStore(this)
-      bufferToSpill.close()
-      host = None
+      val writeLock = hostReadWriteLock.writeLock()
+      writeLock.lock()
+      try {
+        spilledToDisk = true
+        spillCount += 1
+        SpillFramework.removeFromHostStore(this)
+        bufferToSpill.close()
+        host = None
+      } finally {
+        writeLock.unlock()
+      }
 
       if (!commit) {
         // if we are not committing, we want to account for these bytes
@@ -879,8 +966,14 @@ class SpillablePartialFileHandle private (
         fileChannel = None
         randomAccessFile = None
 
-        // Release host buffer (removes from SpillFramework tracking and closes buffer)
-        releaseHostResource()
+        // Release host buffer under write lock so no concurrent reader can access freed memory
+        val writeLock = hostReadWriteLock.writeLock()
+        writeLock.lock()
+        try {
+          releaseHostResource()
+        } finally {
+          writeLock.unlock()
+        }
 
         result
       }
