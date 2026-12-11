@@ -20,7 +20,8 @@ import java.io.{InputStream, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.util.HashSet
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, ExecutionException, ExecutorService, Future,
+  RejectedExecutionException}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
@@ -417,6 +418,18 @@ class MultithreadedShuffleBufferCatalog extends Logging {
    * @return optional cleanup statistics (None if this catalog has no data for the shuffle)
    */
   def unregisterShuffle(shuffleId: Int): Option[ShuffleCleanupStats] = {
+    val (statsOpt, handles) = detachShuffle(shuffleId)
+    closeHandles(shuffleId, handles)
+    statsOpt
+  }
+
+  /**
+   * Atomically detach a shuffle from the catalog and collect its cleanup statistics and unique
+   * partial-file handles without closing them yet, so callers can close handles in parallel
+   * across multiple shuffles.
+   */
+  private[rapids] def detachShuffle(
+      shuffleId: Int): (Option[ShuffleCleanupStats], Seq[SpillablePartialFileHandle]) = {
     // Close the registration in the same step that detaches it, so a writer that looked it up
     // earlier cannot publish into a registration that is no longer reachable.
     var outputs: Iterable[MapOutputSegments] = Nil
@@ -426,7 +439,8 @@ class MultithreadedShuffleBufferCatalog extends Logging {
     })
 
     // Collect unique handles and gather statistics before closing
-    val closedHandles = new HashSet[SpillablePartialFileHandle]()
+    val seenHandles = new HashSet[SpillablePartialFileHandle]()
+    val uniqueHandles = new ArrayBuffer[SpillablePartialFileHandle]()
     var bytesFromMemory = 0L
     var bytesFromDisk = 0L
     var numExpansions = 0
@@ -436,7 +450,8 @@ class MultithreadedShuffleBufferCatalog extends Logging {
     outputs.foreach { output =>
       output.handles.foreach { handle =>
         // Only process each handle once
-        if (closedHandles.add(handle)) {
+        if (seenHandles.add(handle)) {
+          uniqueHandles += handle
           // Collect statistics before closing
           val totalBytes = handle.getTotalBytesWritten
           if (handle.isMemoryBased && !handle.isSpilled) {
@@ -451,23 +466,88 @@ class MultithreadedShuffleBufferCatalog extends Logging {
           if (handle.isFileOnly) {
             numForcedFileOnly += 1
           }
-
-          closeHandle(shuffleId, handle)
         }
       }
     }
 
-    logDebug(s"Unregistered shuffle $shuffleId: cleanup requested for ${closedHandles.size()} " +
+    logDebug(s"Unregistered shuffle $shuffleId: cleanup requested for ${uniqueHandles.size} " +
       s"handles, bytesFromMemory=$bytesFromMemory, bytesFromDisk=$bytesFromDisk, " +
       s"numExpansions=$numExpansions, numSpills=$numSpills, numForcedFileOnly=$numForcedFileOnly")
 
-    // Return statistics if we had any data
-    if (bytesFromMemory > 0 || bytesFromDisk > 0 ||
+    val statsOpt = if (bytesFromMemory > 0 || bytesFromDisk > 0 ||
         numExpansions > 0 || numSpills > 0 || numForcedFileOnly > 0) {
       Some(ShuffleCleanupStats(shuffleId, bytesFromMemory, bytesFromDisk,
         numExpansions, numSpills, numForcedFileOnly))
     } else {
       None
+    }
+    (statsOpt, uniqueHandles.toSeq)
+  }
+
+  /**
+   * Close detached handles across a bounded worker pool in contiguous chunks to reduce
+   * deallocation latency when freeing large numbers of partial-file buffers. Falls back to
+   * inline closing if the pool rejects work or has <= 1 worker.
+   */
+  private[rapids] def closeHandlesParallel(
+      entries: IndexedSeq[(Int, SpillablePartialFileHandle)],
+      workerPool: ExecutorService,
+      workerCount: Int): Unit = {
+    val total = entries.size
+    if (total == 0) {
+      return
+    }
+    if (total == 1 || workerCount <= 1) {
+      entries.foreach { case (shuffleId, handle) => closeHandle(shuffleId, handle) }
+      return
+    }
+
+    val numChunks = math.min(workerCount, total)
+    val chunkSize = (total + numChunks - 1) / numChunks
+    val futures = new ArrayBuffer[Future[_]](numChunks)
+
+    var start = 0
+    while (start < total) {
+      val chunkStart = start
+      val chunkEnd = math.min(start + chunkSize, total)
+      val task = new Runnable {
+        override def run(): Unit = {
+          var i = chunkStart
+          while (i < chunkEnd) {
+            val (shuffleId, handle) = entries(i)
+            closeHandle(shuffleId, handle)
+            i += 1
+          }
+        }
+      }
+      try {
+        futures += workerPool.submit(task)
+      } catch {
+        case _: RejectedExecutionException =>
+          // Pool is shutting down; close this chunk inline so handles are never leaked
+          task.run()
+      }
+      start = chunkEnd
+    }
+
+    var interrupted = false
+    futures.foreach { f =>
+      var done = false
+      while (!done) {
+        try {
+          f.get()
+          done = true
+        } catch {
+          case _: InterruptedException =>
+            interrupted = true
+          case e: ExecutionException =>
+            logWarning("Unexpected error in parallel shuffle handle cleanup", e.getCause)
+            done = true
+        }
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt()
     }
   }
 
