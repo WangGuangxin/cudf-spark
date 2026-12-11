@@ -59,12 +59,15 @@ public class HadoopInputFile implements RapidsInputFile {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(conf, "Hadoop conf can't be null");
         FileSystem fs = filePath.getFileSystem(conf);
-        int copyBufferSize = conf.getInt(PARQUET_READ_ALLOCATION_SIZE,
-                RapidsInputFile.DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE);
-        return new HadoopInputFile(filePath, fs, copyBufferSize, length);
+        return new HadoopInputFile(filePath, fs, getCopyBufferSize(conf), length);
     }
 
-    private HadoopInputFile(Path filePath, FileSystem fs, int copyBufferSize, long length) {
+    static int getCopyBufferSize(Configuration conf) {
+        return conf.getInt(PARQUET_READ_ALLOCATION_SIZE,
+                RapidsInputFile.DEFAULT_READ_VECTORED_COPY_BUFFER_SIZE);
+    }
+
+    HadoopInputFile(Path filePath, FileSystem fs, int copyBufferSize, long length) {
         Objects.requireNonNull(filePath, "filePath can't be null!");
         Objects.requireNonNull(fs, "FileSystem can't be null");
         if (copyBufferSize <= 0) {

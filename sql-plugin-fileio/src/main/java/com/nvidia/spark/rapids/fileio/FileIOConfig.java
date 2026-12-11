@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.fileio;
 
 import com.nvidia.spark.rapids.ShimReflectionUtils;
+import com.nvidia.spark.rapids.fileio.hadoop.OssFileIO;
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import org.apache.hadoop.conf.Configuration;
@@ -100,8 +101,12 @@ public final class FileIOConfig implements Serializable {
                 || impl.equals(ResolvingRapidsFileIO.class.getSimpleName());
     }
 
+    private boolean isOss() {
+        return impl.equals(OssFileIO.class.getName()) || impl.equals(OssFileIO.class.getSimpleName());
+    }
+
     private Constructor<? extends RapidsFileIO> resolveCustomConstructor() {
-        if (isHadoop() || isResolver()) {
+        if (isHadoop() || isResolver() || isOss()) {
             return null;
         }
         Class<?> rawClass;
@@ -131,6 +136,9 @@ public final class FileIOConfig implements Serializable {
     public RapidsFileIO load(Configuration hadoopConf) {
         if (isResolver()) {
             return new ResolvingRapidsFileIO(options, hadoopConf);
+        }
+        if (isOss()) {
+            return new OssFileIO(hadoopConf);
         }
         try {
             if (isHadoop()) {

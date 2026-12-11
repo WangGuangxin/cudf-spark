@@ -91,6 +91,19 @@ scheme (such as `s3.*` and `S3.*`) are rejected. Dotted URI schemes (such as `cu
 while dotted options (such as `s3.client.impl` alongside `s3.impl`) stay scoped under the shorter
 scheme.
 
+### Using the built-in OSS reader
+
+```properties
+spark.cudf.sql.fileio.impl=ResolvingRapidsFileIO
+spark.cudf.sql.fileio.oss.impl=OssFileIO
+```
+
+`OssFileIO` uses the Hadoop job configuration and the installed Hadoop Aliyun or ADB Spark OSS
+connector. With a compatible connector, tail and vectored reads use exact object byte ranges.
+When Spark supplies the file length, the tail read can use it to locate the requested range.
+The Hadoop stream handles reads when the connector's range API is unavailable, and the Hadoop
+filesystem creates task output files. Unconfigured schemes use the resolver's Hadoop delegate.
+
 ### From planning to file access, lifecycle, and thread safety
 
 1. When the driver plans a scan or prepares a write, it captures the session settings in
