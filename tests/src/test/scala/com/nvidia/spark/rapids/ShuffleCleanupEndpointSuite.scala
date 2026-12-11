@@ -16,12 +16,13 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ScheduledThreadPoolExecutor,
-  TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors,
+  ScheduledThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{doAnswer, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
@@ -370,5 +371,92 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
     }
     assertResult(1, lines.mkString("\n"))(
       lines.count(_.contains("stops after a fatal error")))
+  }
+
+  test("parallel handle cleanup closes handles concurrently and survives per-handle errors") {
+    val catalog = new MultithreadedShuffleBufferCatalog()
+    val entered = new CountDownLatch(2)
+    val release = new CountDownLatch(1)
+    val closedCount = new AtomicInteger(0)
+
+    def blockingHandle(failOnClose: Boolean = false): SpillablePartialFileHandle = {
+      val h = mock[SpillablePartialFileHandle]
+      when(h.getTotalBytesWritten).thenReturn(1024L)
+      when(h.isMemoryBased).thenReturn(true)
+      when(h.isSpilled).thenReturn(false)
+      when(h.isFileOnly).thenReturn(false)
+      when(h.getExpansionCount).thenReturn(0)
+      when(h.getSpillCount).thenReturn(0)
+      doAnswer(_ => {
+        entered.countDown()
+        assert(release.await(awaitSeconds, TimeUnit.SECONDS),
+          "handles should close concurrently across cleanup workers")
+        if (failOnClose) {
+          throw new RuntimeException("injected close error")
+        }
+        closedCount.incrementAndGet()
+        null
+      }).when(h).close()
+      h
+    }
+
+    val h1 = blockingHandle()
+    val h2 = blockingHandle(failOnClose = true)
+    val h3 = blockingHandle()
+    catalog.registerShuffle(1)
+    catalog.registerShuffle(2)
+    catalog.publishMapOutput(1, 0L,
+      new MapOutputSegments.Builder().addPartialFile(h1, Array(1024L)).build())
+    catalog.publishMapOutput(2, 0L,
+      new MapOutputSegments.Builder()
+        .addPartialFile(h2, Array(1024L))
+        .addPartialFile(h3, Array(1024L))
+        .build())
+
+    val (s1, handles1) = catalog.detachShuffle(1)
+    val (s2, handles2) = catalog.detachShuffle(2)
+    assert(s1.exists(_.bytesFromMemory == 1024L))
+    assert(s2.exists(_.bytesFromMemory == 2048L))
+    assert(!catalog.hasActiveShuffle(1))
+    assert(!catalog.hasActiveShuffle(2))
+
+    val entries = (handles1.map(h => (1, h)) ++ handles2.map(h => (2, h))).toIndexedSeq
+    val workerPool = Executors.newFixedThreadPool(2)
+    val done = new CountDownLatch(1)
+    val runner = new Thread(() => {
+      try {
+        catalog.closeHandlesParallel(entries, workerPool, 2)
+      } finally {
+        done.countDown()
+      }
+    })
+    try {
+      runner.start()
+      // Both chunks must enter handle.close() concurrently before release is counted down
+      assert(entered.await(awaitSeconds, TimeUnit.SECONDS),
+        "expected parallel close on at least 2 workers")
+      release.countDown()
+      assert(done.await(awaitSeconds, TimeUnit.SECONDS))
+      assert(closedCount.get() === 2)
+    } finally {
+      release.countDown()
+      workerPool.shutdownNow()
+    }
+  }
+
+  test("parallel handle cleanup falls back inline when worker pool is already shut down") {
+    val catalog = new MultithreadedShuffleBufferCatalog()
+    val h1 = mock[SpillablePartialFileHandle]
+    val h2 = mock[SpillablePartialFileHandle]
+    val shutdownPool = Executors.newFixedThreadPool(2)
+    shutdownPool.shutdownNow()
+
+    catalog.closeHandlesParallel(IndexedSeq((1, h1), (2, h2)), shutdownPool, 2)
+    verify(h1, times(1)).close()
+    verify(h2, times(1)).close()
+  }
+
+  test("MULTITHREADED default poll interval is lower latency than 1000ms") {
+    assert(ShuffleCleanupEndpoint.MULTITHREADED_POLL_INTERVAL_MS === 200L)
   }
 }

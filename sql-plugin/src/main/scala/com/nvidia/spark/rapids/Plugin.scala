@@ -767,7 +767,9 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled
               && !GpuShuffleEnv.isExternalShuffleEnabled && conf.offHeapLimitEnabled) {
             logInfo("Initializing shuffle cleanup endpoint for MULTITHREADED mode")
-            shuffleCleanupEndpoint = new ShuffleCleanupEndpoint(pluginContext)
+            shuffleCleanupEndpoint = new ShuffleCleanupEndpoint(
+              pluginContext,
+              pollIntervalMs = ShuffleCleanupEndpoint.MULTITHREADED_POLL_INTERVAL_MS)
             shuffleCleanupEndpoint.start()
           } else if (conf.isMultiThreadedShuffleManagerMode &&
               conf.isMultithreadedShuffleSkipMergeEnabled &&

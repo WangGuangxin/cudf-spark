@@ -16,11 +16,12 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.{Executors, ExecutorService, ScheduledExecutorService, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
@@ -45,10 +46,24 @@ class ShuffleCleanupEndpoint(
     pluginContext: PluginContext,
     pollIntervalMs: Long = 1000,
     ucxReclaimer: Option[UcxCatalogReclaimer] = None,
-    executorService: ScheduledExecutorService = ShuffleCleanupEndpoint.newPollThread())
+    executorService: ScheduledExecutorService = ShuffleCleanupEndpoint.newPollThread(),
+    cleanupWorkerPool: Option[ExecutorService] = None,
+    cleanupWorkerCount: Int = ShuffleCleanupEndpoint.defaultCleanupThreads)
   extends Logging with AutoCloseable {
 
   private val executorId: String = pluginContext.executorID()
+
+  // Lazily create a bounded worker pool for MULTITHREADED handle deallocation only; UCX mode
+  // never allocates this pool.
+  private val ownedCleanupPool: Option[ExecutorService] =
+    if (ucxReclaimer.isEmpty && cleanupWorkerPool.isEmpty && cleanupWorkerCount > 1) {
+      Some(ShuffleCleanupEndpoint.newCleanupWorkerPool(cleanupWorkerCount))
+    } else {
+      None
+    }
+
+  private val activeCleanupPool: Option[ExecutorService] =
+    cleanupWorkerPool.orElse(ownedCleanupPool)
 
   private val pollTask = new Runnable {
     override def run(): Unit = {
@@ -149,11 +164,13 @@ class ShuffleCleanupEndpoint(
     }
 
     val mtCatalog = catalog.get
-    val statsBuffer = new ArrayBuffer[ShuffleCleanupStats]()
+    val statsBuffer = new ArrayBuffer[ShuffleCleanupStats](shuffleIds.length)
+    val handlesToClose = new ArrayBuffer[(Int, SpillablePartialFileHandle)]()
 
     shuffleIds.foreach { shuffleId =>
       try {
-        val stats = mtCatalog.unregisterShuffle(shuffleId)
+        val (stats, handles) = mtCatalog.detachShuffle(shuffleId)
+        handles.foreach(h => handlesToClose += ((shuffleId, h)))
         stats match {
           case Some(s) =>
             logDebug(s"Cleaned up shuffle $shuffleId: " +
@@ -173,8 +190,25 @@ class ShuffleCleanupEndpoint(
       }
     }
 
+    if (handlesToClose.nonEmpty) {
+      closeDetachedHandles(mtCatalog, handlesToClose)
+    }
+
     if (statsBuffer.nonEmpty) {
       reportStats(statsBuffer.toArray)
+    }
+  }
+
+  private def closeDetachedHandles(
+      mtCatalog: MultithreadedShuffleBufferCatalog,
+      handles: IndexedSeq[(Int, SpillablePartialFileHandle)]): Unit = {
+    activeCleanupPool match {
+      case Some(pool) =>
+        mtCatalog.closeHandlesParallel(handles, pool, cleanupWorkerCount)
+      case None =>
+        handles.foreach { case (shuffleId, handle) =>
+          mtCatalog.closeHandlesParallel(IndexedSeq((shuffleId, handle)), null, 1)
+        }
     }
   }
 
@@ -230,6 +264,19 @@ class ShuffleCleanupEndpoint(
         case _: InterruptedException =>
           executorService.shutdownNow()
       }
+      ownedCleanupPool.foreach { pool =>
+        pool.shutdown()
+        try {
+          if (!pool.awaitTermination(ShuffleCleanupEndpoint.CLOSE_WAIT_SECONDS,
+              TimeUnit.SECONDS)) {
+            pool.shutdownNow()
+          }
+        } catch {
+          case _: InterruptedException =>
+            pool.shutdownNow()
+            Thread.currentThread().interrupt()
+        }
+      }
     }
   }
 
@@ -279,11 +326,13 @@ class ShuffleCleanupEndpoint(
     }
 
     logInfo(s"Final cleanup: cleaning ${activeShuffleIds.size} active shuffle(s)")
-    val statsBuffer = new ArrayBuffer[ShuffleCleanupStats]()
+    val statsBuffer = new ArrayBuffer[ShuffleCleanupStats](activeShuffleIds.size)
+    val handlesToClose = new ArrayBuffer[(Int, SpillablePartialFileHandle)]()
 
     activeShuffleIds.foreach { shuffleId =>
       try {
-        val stats = mtCatalog.unregisterShuffle(shuffleId)
+        val (stats, handles) = mtCatalog.detachShuffle(shuffleId)
+        handles.foreach(h => handlesToClose += ((shuffleId, h)))
         stats.foreach { s =>
           logDebug(s"Final cleanup: shuffle $shuffleId - " +
             s"bytesFromMemory=${s.bytesFromMemory}, bytesFromDisk=${s.bytesFromDisk}")
@@ -293,6 +342,10 @@ class ShuffleCleanupEndpoint(
         case e: Exception =>
           logWarning(s"Failed to clean up shuffle $shuffleId during shutdown", e)
       }
+    }
+
+    if (handlesToClose.nonEmpty) {
+      closeDetachedHandles(mtCatalog, handlesToClose)
     }
 
     // Report final stats to driver (best effort)
@@ -315,6 +368,17 @@ object ShuffleCleanupEndpoint {
   /** How long `close()` waits for the poll thread to end. */
   private[rapids] val CLOSE_WAIT_SECONDS = 5L
 
+  /**
+   * Default poll interval for MULTITHREADED skipMerge cleanup so shuffle buffers are released
+   * promptly between consecutive SQL executions.
+   */
+  private[rapids] val MULTITHREADED_POLL_INTERVAL_MS = 200L
+
+  private[rapids] val MAX_CLEANUP_THREADS = 4
+
+  private[rapids] def defaultCleanupThreads: Int =
+    math.min(MAX_CLEANUP_THREADS, math.max(1, Runtime.getRuntime.availableProcessors() / 4))
+
   private def newPollThread(): ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor(
       GpuDeviceManager.wrapThreadFactory(
@@ -324,4 +388,12 @@ object ShuffleCleanupEndpoint {
           .build(),
         null,
         () => RmmSpark.removeAllCurrentThreadAssociation()))
+
+  private def newCleanupWorkerPool(numThreads: Int): ExecutorService =
+    Executors.newFixedThreadPool(
+      numThreads,
+      new ThreadFactoryBuilder()
+        .setNameFormat("rapids-shuffle-cleanup-worker-%d")
+        .setDaemon(true)
+        .build())
 }
