@@ -21,9 +21,11 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.iceberg.aws.s3.IcebergS3InputFile;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Implementation of {@link RapidsFileIO} using the Iceberg {@link FileIO}.
@@ -49,7 +51,29 @@ public class IcebergFileIO implements RapidsFileIO {
 
   @Override
   public IcebergInputFile newInputFile(String path) throws IOException {
-    return IcebergS3InputFile.maybeCreate(delegate.newInputFile(path), delegate);
+    return wrapInputFile(delegate.newInputFile(path), OptionalLong.empty());
+  }
+
+  /**
+   * Creates an input file with an exact, positive length.
+   * Use {@link #newInputFile(String)} when the length is unknown.
+   *
+   * @throws IllegalArgumentException if length is zero or negative, before accessing the delegate
+   */
+  @Override
+  public IcebergInputFile newInputFile(String path, long length) throws IOException {
+    if (length <= 0) {
+      throw new IllegalArgumentException("length must be positive");
+    }
+    return wrapInputFile(delegate.newInputFile(path, length), OptionalLong.of(length));
+  }
+
+  private IcebergInputFile wrapInputFile(InputFile inputFile, OptionalLong length) {
+    IcebergOssInputFile ossFile = IcebergOssInputFile.tryCreate(inputFile, length);
+    if (ossFile != null) {
+      return ossFile;
+    }
+    return IcebergS3InputFile.maybeCreate(inputFile, delegate, length);
   }
 
   @Override

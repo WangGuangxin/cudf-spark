@@ -46,7 +46,24 @@ public class HadoopFileIO implements RapidsFileIO {
     }
 
     @Override
+    public RapidsInputFile newInputFile(String path, long length) throws IOException {
+        return this.newInputFile(new Path(path), length);
+    }
+
+    @Override
     public RapidsInputFile newInputFile(Path path) throws IOException {
+        return createInputFile(path, -1L);
+    }
+
+    @Override
+    public RapidsInputFile newInputFile(Path path, long length) throws IOException {
+        if (length < 0) {
+            throw new IllegalArgumentException("File length must be non-negative: " + length);
+        }
+        return createInputFile(path, length);
+    }
+
+    private RapidsInputFile createInputFile(Path path, long length) throws IOException {
         String scheme = path.toUri().getScheme();
         if (scheme != null && scheme.startsWith("s3") && RapidsInputFiles.isS3PerfEnabled()) {
             return S3InputFile.create(path, hadoopConf.value());
@@ -54,6 +71,12 @@ public class HadoopFileIO implements RapidsFileIO {
         if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
                 RapidsInputFiles.isGCSPerfEnabled()) {
             return GCSInputFile.create(path, hadoopConf.value());
+        }
+        if (scheme != null && scheme.equalsIgnoreCase("oss") &&
+                RapidsInputFiles.isOssPerfEnabled()) {
+            return length >= 0
+                    ? OssInputFile.create(path, hadoopConf.value(), length)
+                    : OssInputFile.create(path, hadoopConf.value());
         }
         return HadoopInputFile.create(path, hadoopConf.value());
     }

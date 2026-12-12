@@ -46,7 +46,8 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import com.nvidia.spark.rapids.parquet.ParquetPartitionReader.{LocalCopy, PARQUET_MAGIC}
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuParquetCrypto, GpuTypeShims,
-  ParquetMissingStructShims, ParquetVariantShims, ShimFilePartitionReaderFactory, SparkShimImpl}
+  ParquetMissingStructShims, ParquetVariantShims, PartitionedFileUtilsShim,
+  ShimFilePartitionReaderFactory, SparkShimImpl}
 import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetLegacyNanoAsLongShims, ParquetSchemaClipShims, ParquetStringPredShims}
 import org.apache.commons.io.output.{CountingOutputStream, NullOutputStream}
 import org.apache.hadoop.conf.Configuration
@@ -54,6 +55,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
+import org.apache.parquet.filter2.compat.{FilterCompat, RowGroupFilter}
 import org.apache.parquet.filter2.predicate.FilterApi
 import org.apache.parquet.format.Util
 import org.apache.parquet.format.converter.ParquetMetadataConverter
@@ -686,11 +688,12 @@ protected case class GpuParquetFileFilterHandler(
   private def getFooterBuffer(
       fileIO: RapidsFileIO,
       filePath: Path,
+      fileSize: Long,
       conf: Configuration,
       metrics: Map[String, GpuMetric]): HostMemoryBuffer = {
     val inputFile = fileIO.newInputFile(filePath)
     withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        readFooterBuffer(fileIO, filePath, conf))) { hmb =>
+        readFooterBuffer(fileIO, filePath, fileSize, conf))) { hmb =>
       // buffer includes header and trailing length and magic, stripped here
       hmb.slice(MAGIC.length, hmb.getLength - Integer.BYTES - MAGIC.length)
     }
@@ -704,10 +707,11 @@ protected case class GpuParquetFileFilterHandler(
   def readThriftFooter(
       fileIO: RapidsFileIO,
       filePath: Path,
-      conf: Configuration): HostMemoryBuffer = {
+      conf: Configuration,
+      fileSize: Long = -1L): HostMemoryBuffer = {
     val inputFile = fileIO.newInputFile(filePath)
     withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        readFooterBuffer(fileIO, filePath, conf))) { buf =>
+        readFooterBuffer(fileIO, filePath, fileSize, conf))) { buf =>
       // Drop the leading magic, and the trailing footer length and magic, to leave the thrift
       // metadata the hybrid scan reader expects.
       val thriftFooterLength = buf.getLength - MAGIC.length - FOOTER_LENGTH_SIZE - MAGIC.length
@@ -718,6 +722,7 @@ protected case class GpuParquetFileFilterHandler(
   private def readFooterBuffer(
       fileIO: RapidsFileIO,
       filePath: Path,
+      fileSize: Long,
       conf: Configuration): HostMemoryBuffer = {
     if (fileIO.isInstanceOf[HadoopFileIO]) {
       // We should remove this after https://github.com/NVIDIA/spark-rapids/issues/13306 is
@@ -726,6 +731,7 @@ protected case class GpuParquetFileFilterHandler(
       val result = PerfIO.readParquetFooterBuffer(
         filePath,
         conf,
+        fileSize,
         verifyParquetMagic,
         taskMetrics.perfioS3RequestLimiterMetricsRecorder)
       val scheme = filePath.toUri.getScheme
@@ -733,6 +739,8 @@ protected case class GpuParquetFileFilterHandler(
         taskMetrics.recordPerfioS3BackendOnce()
       } else if (result.isDefined && (scheme == "gs" || scheme == "gcs")) {
         taskMetrics.recordPerfioGCSBackendOnce()
+      } else if (result.isDefined && scheme != null && scheme.equalsIgnoreCase("oss")) {
+        taskMetrics.recordPerfioOSSBackendOnce()
       }
       result.getOrElse(readFooterBufUsingHadoop(fileIO, filePath))
     } else {
@@ -800,7 +808,8 @@ protected case class GpuParquetFileFilterHandler(
       readDataSchema: StructType,
       filePath: Path): ParquetFooter = {
     val footerSchema = convertToFooterSchema(readDataSchema)
-    val footerBuffer = getFooterBuffer(fileIO, filePath, conf, metrics)
+    val footerBuffer = getFooterBuffer(
+      fileIO, filePath, PartitionedFileUtilsShim.fileSize(file), conf, metrics)
     withResource(footerBuffer) { footerBuffer =>
       NvtxRegistry.PARQUET_PARSE_FILTER_FOOTER {
         // In the future, if we know we're going to read the entire file,
@@ -827,7 +836,8 @@ protected case class GpuParquetFileFilterHandler(
     NvtxRegistry.PARQUET_READ_FOOTER {
       val inputFile = fileIO.newInputFile(filePath)
       withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-          readFooterBuffer(fileIO, filePath, conf))) { hmb =>
+          readFooterBuffer(
+            fileIO, filePath, PartitionedFileUtilsShim.fileSize(file), conf))) { hmb =>
         ParquetFileReader.readFooter(new HMBInputFile(hmb),
           ParquetMetadataConverter.range(file.start, file.start + file.length))
       }
@@ -934,12 +944,24 @@ protected case class GpuParquetFileFilterHandler(
 
       val blocks = if (pushedFilters.isDefined) {
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
-          // Use the ParquetFileReader to perform dictionary-level filtering
-          ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          //noinspection ScalaDeprecation
-          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
-            parquetReader.getRowGroups
+          val dictionaryFilter = conf.getBoolean(ParquetInputFormat.DICTIONARY_FILTERING_ENABLED,
+            true)
+          val bloomFilter = conf.getBoolean(ParquetInputFormat.BLOOM_FILTERING_ENABLED, true)
+          if (!dictionaryFilter && !bloomFilter) {
+            if (conf.getBoolean(ParquetInputFormat.STATS_FILTERING_ENABLED, true)) {
+              RowGroupFilter.filterRowGroups(
+                FilterCompat.get(pushedFilters.get), footer.getBlocks, fileSchema)
+            } else {
+              footer.getBlocks
+            }
+          } else {
+            // Dictionary and bloom filtering may read pages beyond the footer.
+            ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
+            //noinspection ScalaDeprecation
+            withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+              footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+              parquetReader.getRowGroups
+            }
           }
         }
       } else {
@@ -1628,7 +1650,8 @@ case class GpuParquetMultiFilePartitionReaderFactory(
       val readFooter = (file: PartitionedFile, fileConf: Configuration) => {
         val filePath = new Path(new URI(file.filePath.toString()))
         NvtxRegistry.HYBRID_SCAN_READ_FOOTER {
-          filterHandler.readThriftFooter(fileIO, filePath, fileConf)
+          filterHandler.readThriftFooter(
+            fileIO, filePath, fileConf, PartitionedFileUtilsShim.fileSize(file))
         }
       }
       new HybridScanMultithreadedParquetPartitionReader(fileIO, conf, files,
@@ -1768,7 +1791,8 @@ case class GpuParquetPartitionReaderFactory(
     val filePath = new Path(new URI(file.filePath.toString()))
     val startTime = System.nanoTime()
     val footer = NvtxRegistry.HYBRID_SCAN_READ_FOOTER {
-      filterHandler.readThriftFooter(fileIO, filePath, conf)
+      filterHandler.readThriftFooter(
+        fileIO, filePath, conf, PartitionedFileUtilsShim.fileSize(file))
     }
     metrics.get(FILTER_TIME).foreach {
       _ += (System.nanoTime() - startTime)

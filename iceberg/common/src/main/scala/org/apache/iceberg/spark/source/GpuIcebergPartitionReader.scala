@@ -116,7 +116,16 @@ class GpuIcebergPartitionReader(
       .toSeq
 
     val inputFiles = tasks.flatMap(t => Seq(t.file()) ++ t.deletes().asScala)
-      .map(f => locationOf(f) -> rapidsFileIO.newInputFile(locationOf(f)))
+      .map { f =>
+        val loc = locationOf(f)
+        val size = f.fileSizeInBytes()
+        val inputFile = if (size > 0) {
+          rapidsFileIO.newInputFile(loc, size)
+        } else {
+          rapidsFileIO.newInputFile(loc)
+        }
+        loc -> inputFile
+      }
       .toMap
 
     val taskMap = toMapStrict(tasks.map(t => {

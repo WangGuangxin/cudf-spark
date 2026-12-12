@@ -83,6 +83,9 @@ class GpuTaskMetrics extends Serializable with Logging {
   private val perfioGcsHttpExecutors = new LongAccumulator
   private val perfioGcsGrpcExecutors = new LongAccumulator
 
+  // OSS PerfIO executor counts using the Hadoop OSS connector direct ranged-GET path.
+  private val perfioOssDirectExecutors = new LongAccumulator
+
   private var maxHostBytesAllocated: Long = 0
   private var maxPageableBytesAllocated: Long = 0
   private var maxPinnedBytesAllocated: Long = 0
@@ -153,6 +156,7 @@ class GpuTaskMetrics extends Serializable with Logging {
     "perfio.s3.iceberg.fallbacks" -> perfioS3IcebergFallbacks,
     "perfio.gcs.http.executors" -> perfioGcsHttpExecutors,
     "perfio.gcs.grpc.executors" -> perfioGcsGrpcExecutors,
+    "perfio.oss.direct.executors" -> perfioOssDirectExecutors,
     "perfio.s3.requestLimiter.totalWaitTime" -> perfioS3RequestLimiterTotalWaitTime,
     "perfio.s3.requestLimiter.maxWaitingRequests" -> perfioS3RequestLimiterMaxWaitingRequests
   )
@@ -353,6 +357,13 @@ class GpuTaskMetrics extends Serializable with Logging {
       case _      => perfioGcsHttpExecutors
     }
     recordPerfioBackendOnce(acc)
+  }
+
+  /** Records this executor after an OSS PerfIO read succeeds, once per stage. */
+  def recordPerfioOSSBackendOnce(): Unit = {
+    if (PerfIO.ossBackendName == "direct") {
+      recordPerfioBackendOnce(perfioOssDirectExecutors)
+    }
   }
 
   def recordPerfioS3IcebergFallback(): Unit = {

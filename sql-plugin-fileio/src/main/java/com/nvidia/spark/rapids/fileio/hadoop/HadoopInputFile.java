@@ -66,6 +66,10 @@ public class HadoopInputFile implements RapidsInputFile {
         return filePath.toString();
     }
 
+    public FileSystem getFileSystem() {
+        return fs;
+    }
+
     @Override
     public long getLength() throws IOException {
         return fs.getFileStatus(this.filePath).getLen();

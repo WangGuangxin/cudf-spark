@@ -16,22 +16,30 @@
 
 package org.apache.iceberg.parquet
 
-import scala.collection.JavaConverters._
+import java.io.{EOFException, InputStream, IOException}
 
+import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
+
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
+import com.nvidia.spark.rapids.fileio.iceberg.{IcebergInputFile, IcebergOssInputFile}
 import com.nvidia.spark.rapids.iceberg.ShimUtils
+import com.nvidia.spark.rapids.parquet.ParquetFooterUtils
 import org.apache.hadoop.fs.Path
 import org.apache.iceberg.Schema
 import org.apache.iceberg.io.InputFile
 import org.apache.iceberg.mapping.NameMapping
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
-import org.apache.iceberg.shaded.org.apache.parquet.io.{InputFile => ShadedInputFile}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{ParquetFileReader, ParquetFileWriter}
+import org.apache.iceberg.shaded.org.apache.parquet.io.{DelegatingSeekableInputStream,
+  InputFile => ShadedInputFile, SeekableInputStream}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.{GroupType => ShadedGroupType,
   MessageType => ShadedMessageType, OriginalType, Type => ShadedType}
 
-object GpuParquetIO {
+import org.apache.spark.internal.Logging
+
+object GpuParquetIO extends Logging {
   /**
    * Retain a physical carrier for deletion-vector reads with no projected data columns.
    * Only its row count is used. Preserve repetition, field IDs and LIST/MAP shapes, but use
@@ -115,5 +123,120 @@ object GpuParquetIO {
       options: ParquetReadOptions,
       metrics: Map[String, GpuMetric]): ParquetFileReader = {
     ShimUtils.openParquetReader(inputFile, filePath, options, metrics)
+  }
+
+  /** Supplies an in-memory footer to Iceberg versions without a parsed-footer constructor. */
+  def openOssReader(
+      inputFile: IcebergOssInputFile,
+      filePath: Path,
+      options: ParquetReadOptions,
+      metrics: Map[String, GpuMetric]): ParquetFileReader = {
+    val reader = try {
+      val length = inputFile.getLength
+      withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
+          ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { footer =>
+        val headerLength = ParquetFileWriter.MAGIC.length
+        val tailLength = footer.getLength - headerLength
+        if (tailLength <= 0 || tailLength > length || tailLength > Int.MaxValue) {
+          None
+        } else {
+          val tail = new Array[Byte](tailLength.toInt)
+          footer.getBytes(tail, 0, headerLength, tail.length)
+          val cached = new FooterCachedParquetInputFile(file(inputFile.getDelegate), length, tail)
+          Some(ParquetFileReader.open(cached, options))
+        }
+      }
+    } catch {
+      case NonFatal(e) =>
+        logDebug(s"Could not use the cached Iceberg OSS footer for $filePath", e)
+        None
+    }
+    reader.getOrElse(ParquetFileReader.open(file(inputFile.getDelegate), options))
+  }
+}
+
+/** Serves the footer at its original offsets and opens the object only for other reads. */
+private[parquet] final class FooterCachedParquetInputFile(
+    underlying: => ShadedInputFile,
+    length: Long,
+    tail: Array[Byte]) extends ShadedInputFile {
+  private val tailStart = length - tail.length
+  private lazy val uncachedFile = underlying
+
+  override def getLength: Long = length
+
+  override def newStream(): SeekableInputStream = {
+    val input = new TailCachedStream
+    new DelegatingSeekableInputStream(input) {
+      override def getPos: Long = {
+        input.checkOpen()
+        input.position
+      }
+      override def seek(offset: Long): Unit = {
+        input.checkOpen()
+        if (offset < 0 || offset > length) {
+          throw new EOFException(s"Invalid Parquet file position $offset")
+        }
+        input.position = offset
+      }
+    }
+  }
+
+  private final class TailCachedStream extends InputStream {
+    var position: Long = 0L
+    private var remote: SeekableInputStream = _
+    private var closed = false
+    private val oneByte = new Array[Byte](1)
+
+    override def read(): Int = {
+      if (read(oneByte, 0, 1) == -1) -1 else oneByte(0) & 0xff
+    }
+
+    override def read(bytes: Array[Byte], offset: Int, count: Int): Int = {
+      checkOpen()
+      if (offset < 0 || count < 0 || offset > bytes.length - count) {
+        throw new IndexOutOfBoundsException
+      }
+      if (count == 0) {
+        0
+      } else if (position >= length) {
+        -1
+      } else {
+        val copied = if (position >= tailStart) {
+          val size = math.min(count.toLong, length - position).toInt
+          System.arraycopy(tail, (position - tailStart).toInt, bytes, offset, size)
+          size
+        } else {
+          if (remote == null) {
+            remote = uncachedFile.newStream()
+          }
+          if (remote.getPos != position) {
+            remote.seek(position)
+          }
+          remote.read(bytes, offset, math.min(count.toLong, tailStart - position).toInt)
+        }
+        if (copied > 0) {
+          position += copied
+        }
+        copied
+      }
+    }
+
+    override def close(): Unit = {
+      if (!closed) {
+        closed = true
+        val stream = remote
+        remote = null
+        if (stream != null) {
+          stream.close()
+        }
+      }
+    }
+
+    def checkOpen(): Unit = {
+      if (closed) {
+        throw new IOException("Parquet input stream is closed")
+      }
+    }
   }
 }

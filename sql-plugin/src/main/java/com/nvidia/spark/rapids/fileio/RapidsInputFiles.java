@@ -39,4 +39,12 @@ public final class RapidsInputFiles {
         return com.nvidia.spark.rapids.PerfIO$.MODULE$.isGCSPerfEnabled();
     }
 
+    /**
+     * True iff PerfIO initialized OSS support on this executor. Returns false until
+     * PerfIO is initialized.
+     */
+    public static boolean isOssPerfEnabled() {
+        return com.nvidia.spark.rapids.PerfIO$.MODULE$.isOssPerfEnabled();
+    }
+
 }

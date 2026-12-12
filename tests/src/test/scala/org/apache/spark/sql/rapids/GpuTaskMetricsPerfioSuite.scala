@@ -31,4 +31,8 @@ class GpuTaskMetricsPerfioSuite extends AnyFunSuite {
   test("recordPerfioS3BackendOnce ignores unregistered accumulators") {
     new GpuTaskMetrics().recordPerfioS3BackendOnce()
   }
+
+  test("recordPerfioOSSBackendOnce ignores unregistered accumulators") {
+    new GpuTaskMetrics().recordPerfioOSSBackendOnce()
+  }
 }

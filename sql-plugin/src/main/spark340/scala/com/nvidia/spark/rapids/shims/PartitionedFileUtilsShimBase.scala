@@ -35,6 +35,8 @@ trait PartitionedFileUtilsShimBase {
                          length: Long): PartitionedFile = PartitionedFile(partitionValues,
     SparkPath.fromPathString(filePath), start, length)
 
+  def fileSize(pf: PartitionedFile): Long = pf.fileSize
+
   def withNewLocations(pf: PartitionedFile, locations: Seq[String]): PartitionedFile = {
     pf.copy(locations = locations.toArray)
   }
