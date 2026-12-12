@@ -21,33 +21,26 @@ import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
-import org.mockito.ArgumentMatchers.{any, anyInt, anyLong}
+import org.mockito.ArgumentMatchers.{any, anyLong}
 import org.mockito.Mockito.{verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 class MultiSegmentFileRegionSuite extends AnyFunSuite {
 
-  test("transferTo returns zero when the target channel is not writable") {
+  test("transferTo handles backpressure and partial writes across segments") {
     val data = "shuffle-data".getBytes("UTF-8")
     val handle = mock[SpillablePartialFileHandle]
-    when(handle.readAt(anyLong(), any[Array[Byte]](), anyInt(), anyInt()))
+    when(handle.transferTo(anyLong(), anyLong(), any[WritableByteChannel]()))
       .thenAnswer(invocation => {
         val position = invocation.getArgument[Long](0).toInt
-        val target = invocation.getArgument[Array[Byte]](1)
-        val offset = invocation.getArgument[Int](2)
-        val length = invocation.getArgument[Int](3)
-        val toCopy = math.min(length, data.length - position)
-        if (toCopy > 0) {
-          System.arraycopy(data, position, target, offset, toCopy)
-          toCopy
-        } else {
-          -1
-        }
+        val length = invocation.getArgument[Long](1).toInt
+        val target = invocation.getArgument[WritableByteChannel](2)
+        target.write(ByteBuffer.wrap(data, position, length)).toLong
       })
 
     val region = new MultiSegmentFileRegion(
-      Seq(PartitionSegment(handle, 0, data.length)), Seq(handle))
+      Seq(PartitionSegment(handle, 8, 4), PartitionSegment(handle, 0, 7)), Seq(handle))
     val channel = new ZeroThenWriteChannel
 
     try {
@@ -55,9 +48,12 @@ class MultiSegmentFileRegionSuite extends AnyFunSuite {
       assert(region.transferred() === 0)
       assert(channel.writeCalls === 1)
 
-      assert(region.transferTo(channel, 0) === data.length)
-      assert(region.transferred() === data.length)
-      assert(channel.bytes === data)
+      for (written <- Seq(3, 1, 3, 3, 1)) {
+        assert(region.transferTo(channel, region.transferred()) === written)
+      }
+      assert(region.transferred() === 11)
+      assert(region.transferTo(channel, region.transferred()) === 0)
+      assert(channel.bytes === "datashuffle".getBytes("UTF-8"))
     } finally {
       assert(region.release())
     }
@@ -76,7 +72,7 @@ class MultiSegmentFileRegionSuite extends AnyFunSuite {
       if (writeCalls == 1) {
         0
       } else {
-        val bytes = new Array[Byte](src.remaining())
+        val bytes = new Array[Byte](math.min(src.remaining(), 3))
         src.get(bytes)
         output.write(bytes)
         bytes.length

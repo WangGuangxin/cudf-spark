@@ -16,7 +16,9 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.{BufferedOutputStream, File, FileOutputStream}
+import java.io.{BufferedOutputStream, ByteArrayOutputStream, File, FileOutputStream}
+import java.nio.ByteBuffer
+import java.nio.channels.{Channels, WritableByteChannel}
 import java.util.Arrays
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, CyclicBarrier, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
@@ -140,6 +142,66 @@ class SpillablePartialFileHandleSuite
       
       assert(bytesRead == testData.length)
       assert(readBuffer.sameElements(testData))
+    }
+  }
+
+  test("transfer retains the direct host buffer while the handle spills") {
+    val tempFile = File.createTempFile("test-transfer-spill-", ".tmp")
+    val data = "shuffle-data".getBytes("UTF-8")
+    withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)) { handle =>
+      handle.write(data, 0, data.length)
+      handle.finishWrite()
+      val buffer = handle.host.get
+      val output = new ByteArrayOutputStream()
+      val channel = new WritableByteChannel {
+        override def isOpen: Boolean = true
+        override def close(): Unit = ()
+
+        override def write(src: ByteBuffer): Int = {
+          assert(src.isDirect)
+          assert(buffer.getRefCount == 2)
+          assert(handle.spill() == data.length)
+          assert(buffer.getRefCount == 1)
+          val prefix = new Array[Byte](4)
+          src.get(prefix)
+          output.write(prefix)
+          prefix.length
+        }
+      }
+
+      handle.acquireRead()
+      try {
+        assert(handle.transferTo(0, data.length, channel) == 4)
+        assert(buffer.getRefCount == 0)
+        withResource(Channels.newChannel(output)) { fileTarget =>
+          assert(handle.transferTo(4, data.length, fileTarget) == data.length - 4)
+        }
+        assert(output.toByteArray.sameElements(data))
+      } finally {
+        handle.releaseRead()
+      }
+    }
+  }
+
+  test("file-only transfer respects segment bounds and reports unexpected EOF") {
+    withFinishedFileOnlyHandle() { (handle, file) =>
+      val output = new ByteArrayOutputStream()
+      handle.acquireRead()
+      try {
+        withResource(Channels.newChannel(output)) { target =>
+          assert(handle.transferTo(1, 2, target) == 2)
+          assert(output.toByteArray.sameElements("ea".getBytes("UTF-8")))
+          withResource(new FileOutputStream(file)) { _ =>
+            assert(handle.transferTo(1, 2, target) == -1)
+          }
+        }
+      } finally {
+        handle.releaseRead()
+      }
     }
   }
 

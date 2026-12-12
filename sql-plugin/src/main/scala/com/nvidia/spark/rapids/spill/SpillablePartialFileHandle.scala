@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.spill
 
 import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, RandomAccessFile}
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
+import java.nio.channels.{FileChannel, WritableByteChannel}
 
 import scala.util.control.NonFatal
 
@@ -501,7 +501,6 @@ class SpillablePartialFileHandle private (
    *
    * This is the primary read interface for this handle, used by:
    * - MultiSegmentInputStream for streaming reads
-   * - MultiSegmentFileRegion for network transfer
    * - nioByteBuffer() for ManagedBuffer interface
    *
    * @param position starting position to read from (0-based)
@@ -571,6 +570,55 @@ class SpillablePartialFileHandle private (
       val raf = new RandomAccessFile(file, "r")
       randomAccessFile = Some(raf)
       fileChannel = Some(raf.getChannel)
+    }
+  }
+
+  /**
+   * Transfer a finished segment to the shuffle connection. The caller holds a read lease for
+   * the file; retain the host buffer separately because it can spill while that lease is active.
+   * The channel may accept only part of the segment, including zero bytes under backpressure.
+   */
+  private[rapids] def transferTo(
+      position: Long,
+      length: Long,
+      target: WritableByteChannel): Long = {
+    require(length >= 0, "Transfer length must be non-negative")
+    if (!writeFinished) {
+      throw new IllegalStateException("Cannot transfer before write is finished")
+    }
+    if (position < 0 || position >= totalBytesWritten) {
+      return -1L
+    }
+    val remaining = math.min(length, totalBytesWritten - position)
+    if (remaining == 0) {
+      return 0L
+    }
+
+    val retainedHost = if (shouldUseFile) {
+      None
+    } else {
+      synchronized {
+        if (spilledToDisk) {
+          None
+        } else {
+          val buffer = host.getOrElse {
+            throw new IllegalStateException("Host buffer is null but spilledToDisk is false")
+          }
+          buffer.incRefCount()
+          host
+        }
+      }
+    }
+    retainedHost match {
+      case Some(buffer) =>
+        withResource(buffer) { retained =>
+          target.write(retained.asByteBuffer(position, remaining.toInt)).toLong
+        }
+      case None =>
+        ensureFileChannelOpen()
+        val channel = fileChannel.get
+        val written = channel.transferTo(position, remaining, target)
+        if (written == 0 && position >= channel.size()) -1L else written
     }
   }
 
