@@ -20,7 +20,7 @@ import java.io.{BufferedOutputStream, ByteArrayOutputStream, File, FileOutputStr
 import java.nio.ByteBuffer
 import java.nio.channels.{Channels, WritableByteChannel}
 import java.util.Arrays
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, CyclicBarrier, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, CyclicBarrier, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
@@ -145,7 +145,7 @@ class SpillablePartialFileHandleSuite
     }
   }
 
-  test("transfer retains the direct host buffer while the handle spills") {
+  test("concurrent partial transfers preserve their slices across spill") {
     val tempFile = File.createTempFile("test-transfer-spill-", ".tmp")
     val data = "shuffle-data".getBytes("UTF-8")
     withResource(SpillablePartialFileHandle.createMemoryWithSpill(
@@ -156,33 +156,56 @@ class SpillablePartialFileHandleSuite
       handle.write(data, 0, data.length)
       handle.finishWrite()
       val buffer = handle.host.get
-      val output = new ByteArrayOutputStream()
-      val channel = new WritableByteChannel {
-        override def isOpen: Boolean = true
-        override def close(): Unit = ()
-
-        override def write(src: ByteBuffer): Int = {
-          assert(src.isDirect)
-          assert(buffer.getRefCount == 2)
-          assert(handle.spill() == data.length)
-          assert(buffer.getRefCount == 1)
-          val prefix = new Array[Byte](4)
-          src.get(prefix)
-          output.write(prefix)
-          prefix.length
-        }
-      }
-
-      handle.acquireRead()
+      val offsets = Seq(0, 4)
+      val sliceLength = 6
+      val writing = new CountDownLatch(offsets.size)
+      val spilled = new CountDownLatch(1)
+      val pool = Executors.newFixedThreadPool(offsets.size)
       try {
-        assert(handle.transferTo(0, data.length, channel) == 4)
-        assert(buffer.getRefCount == 0)
-        withResource(Channels.newChannel(output)) { fileTarget =>
-          assert(handle.transferTo(4, data.length, fileTarget) == data.length - 4)
+        val transfers = offsets.map { offset =>
+          pool.submit(new Callable[Array[Byte]] {
+            override def call(): Array[Byte] = {
+              handle.acquireRead()
+              try {
+                val output = new ByteArrayOutputStream()
+                val channel = new WritableByteChannel {
+                  override def isOpen: Boolean = true
+                  override def close(): Unit = ()
+                  override def write(src: ByteBuffer): Int = {
+                    assert(src.isDirect)
+                    writing.countDown()
+                    assert(spilled.await(10, TimeUnit.SECONDS))
+                    output.write(src.get().toInt)
+                    1
+                  }
+                }
+                assert(handle.transferTo(offset, sliceLength, channel) == 1)
+                withResource(Channels.newChannel(output)) { target =>
+                  assert(handle.transferTo(offset + 1, sliceLength - 1, target) == sliceLength - 1)
+                }
+                output.toByteArray
+              } finally {
+                handle.releaseRead()
+              }
+            }
+          })
         }
-        assert(output.toByteArray.sameElements(data))
+        assert(writing.await(10, TimeUnit.SECONDS))
+        val read = new Array[Byte](data.length)
+        assert(handle.readAt(0, read, 0, read.length) == read.length)
+        assert(read.sameElements(data))
+        assert(handle.spill() == data.length)
+        assert(buffer.getRefCount == offsets.size)
+        spilled.countDown()
+        transfers.zip(offsets).foreach { case (transfer, offset) =>
+          assert(transfer.get(10, TimeUnit.SECONDS).sameElements(
+            data.slice(offset, offset + sliceLength)))
+        }
+        assert(buffer.getRefCount == 0)
       } finally {
-        handle.releaseRead()
+        spilled.countDown()
+        pool.shutdownNow()
+        assert(pool.awaitTermination(10, TimeUnit.SECONDS))
       }
     }
   }
@@ -471,6 +494,13 @@ class SpillablePartialFileHandleSuite
       val readBuffer = new Array[Byte](testData.length)
       assert(handle.readAt(0, readBuffer, 0, readBuffer.length) == readBuffer.length)
       assert(readBuffer.sameElements(testData))
+    }
+  }
+
+  test("host transfer view length is capped before narrowing to Int") {
+    val max = Int.MaxValue
+    Seq(max.toLong, max.toLong + 1, Long.MaxValue).foreach { remaining =>
+      assert(SpillablePartialFileHandle.boundedReadLengthAsInt(max, remaining) == max)
     }
   }
 

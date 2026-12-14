@@ -612,7 +612,9 @@ class SpillablePartialFileHandle private (
     retainedHost match {
       case Some(buffer) =>
         withResource(buffer) { retained =>
-          target.write(retained.asByteBuffer(position, remaining.toInt)).toLong
+          val viewLength = SpillablePartialFileHandle.boundedReadLengthAsInt(
+            Int.MaxValue, remaining)
+          target.write(retained.asByteBuffer(position, viewLength)).toLong
         }
       case None =>
         ensureFileChannelOpen()
