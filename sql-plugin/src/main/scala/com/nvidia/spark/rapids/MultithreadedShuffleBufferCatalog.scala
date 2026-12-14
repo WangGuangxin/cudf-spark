@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
+import _root_.io.netty.buffer.{ByteBuf, PooledByteBufAllocator}
 import _root_.io.netty.handler.stream.ChunkedStream
 import com.nvidia.spark.rapids.spill.{ClosedPartialFileHandleException, SpillablePartialFileHandle}
 
@@ -682,8 +683,8 @@ class MultiSegmentInputStream(
 /**
  * A FileRegion implementation that streams data from multiple partition segments.
  *
- * Each segment is transferred from its host buffer or partial file directly to the target
- * channel. The file region retains the handles until Netty has finished the transfer.
+ * The region retains the handles until Netty has finished the transfer. File reads for
+ * wrapped channels share one buffer per region, independent of other readers of the file.
  *
  * Spark's MessageWithHeader only accepts ByteBuf or FileRegion. By implementing
  * FileRegion, we can provide streaming transfer while remaining compatible with
@@ -701,6 +702,18 @@ class MultiSegmentFileRegion(
   // Track current position within the logical data stream
   private var currentSegmentIndex: Int = 0
   private var bytesTransferredInCurrentSegment: Long = 0
+  // Only wrapped channels reading from disk need a buffer. Keep its unread tail across
+  // partial writes and release the pooled allocation with this region.
+  private var fileBuffer: ByteBuf = _
+  private var pending: ByteBuffer = _
+  private val getFileBuffer = () => {
+    if (fileBuffer == null) {
+      val size = 64 * 1024
+      fileBuffer = PooledByteBufAllocator.DEFAULT.directBuffer(size, size)
+      pending = fileBuffer.nioBuffer(0, size)
+    }
+    pending
+  }
   // Keeps the partial shuffle file handles open until this file region is deallocated.
   private val lease = ShuffleHandleLease.acquire(handles)
 
@@ -738,7 +751,11 @@ class MultiSegmentFileRegion(
         bytesTransferredInCurrentSegment = 0
       } else {
         val handlePosition = segment.offset + bytesTransferredInCurrentSegment
-        val written = segment.handle.transferTo(handlePosition, remainingInSegment, target)
+        val written = if (pending != null && pending.hasRemaining) {
+          target.write(pending).toLong
+        } else {
+          segment.handle.transferTo(handlePosition, remainingInSegment, target, getFileBuffer)
+        }
         if (written < 0) {
           throw new IOException(
             s"Unexpected EOF reading segment at position $handlePosition")
@@ -753,6 +770,12 @@ class MultiSegmentFileRegion(
   }
 
   override protected def deallocate(): Unit = {
-    lease.close()
+    try {
+      if (fileBuffer != null) {
+        fileBuffer.release()
+      }
+    } finally {
+      lease.close()
+    }
   }
 }

@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.spill
 
 import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, RandomAccessFile}
 import java.nio.ByteBuffer
-import java.nio.channels.{FileChannel, WritableByteChannel}
+import java.nio.channels.{FileChannel, SocketChannel, WritableByteChannel}
 
 import scala.util.control.NonFatal
 
@@ -577,11 +577,13 @@ class SpillablePartialFileHandle private (
    * Transfer a finished segment to the shuffle connection. The caller holds a read lease for
    * the file; retain the host buffer separately because it can spill while that lease is active.
    * The channel may accept only part of the segment, including zero bytes under backpressure.
+   * The caller supplies a scratch buffer on demand and drains it before the next transfer.
    */
   private[rapids] def transferTo(
       position: Long,
       length: Long,
-      target: WritableByteChannel): Long = {
+      target: WritableByteChannel,
+      fileBuffer: () => ByteBuffer): Long = {
     require(length >= 0, "Transfer length must be non-negative")
     if (!writeFinished) {
       throw new IllegalStateException("Cannot transfer before write is finished")
@@ -619,8 +621,23 @@ class SpillablePartialFileHandle private (
       case None =>
         ensureFileChannelOpen()
         val channel = fileChannel.get
-        val written = channel.transferTo(position, remaining, target)
-        if (written == 0 && position >= channel.size()) -1L else written
+        if (target.isInstanceOf[SocketChannel]) {
+          val written = channel.transferTo(position, remaining, target)
+          if (written == 0 && position >= channel.size()) -1L else written
+        } else {
+          // Netty epoll wraps the socket. FileChannel.transferTo would fall back to a loop
+          // copying through an 8 KiB heap buffer. Do one bounded write per Netty attempt.
+          val buffer = fileBuffer()
+          buffer.clear()
+          buffer.limit(SpillablePartialFileHandle.boundedReadLengthAsInt(
+            buffer.capacity(), remaining))
+          val read = try {
+            channel.read(buffer, position)
+          } finally {
+            buffer.flip()
+          }
+          if (read <= 0) read.toLong else target.write(buffer).toLong
+        }
     }
   }
 

@@ -179,9 +179,12 @@ class SpillablePartialFileHandleSuite
                     1
                   }
                 }
-                assert(handle.transferTo(offset, sliceLength, channel) == 1)
+                val noBuffer = () => fail("Host transfers should not request a file buffer")
+                assert(handle.transferTo(offset, sliceLength, channel, noBuffer) == 1)
                 withResource(Channels.newChannel(output)) { target =>
-                  assert(handle.transferTo(offset + 1, sliceLength - 1, target) == sliceLength - 1)
+                  val remaining = sliceLength - 1
+                  assert(handle.transferTo(offset + 1, remaining, target,
+                    () => ByteBuffer.allocate(remaining)) == remaining)
                 }
                 output.toByteArray
               } finally {
@@ -216,10 +219,11 @@ class SpillablePartialFileHandleSuite
       handle.acquireRead()
       try {
         withResource(Channels.newChannel(output)) { target =>
-          assert(handle.transferTo(1, 2, target) == 2)
+          val buffer = ByteBuffer.allocate(8)
+          assert(handle.transferTo(1, 2, target, () => buffer) == 2)
           assert(output.toByteArray.sameElements("ea".getBytes("UTF-8")))
           withResource(new FileOutputStream(file)) { _ =>
-            assert(handle.transferTo(1, 2, target) == -1)
+            assert(handle.transferTo(1, 2, target, () => buffer) == -1)
           }
         }
       } finally {
