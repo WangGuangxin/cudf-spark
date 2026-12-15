@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.io.{File, FileNotFoundException, IOException}
 import java.net.{URI, URISyntaxException}
-import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutorCompletionService, Future, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutionException, ExecutorCompletionService, Future, ThreadPoolExecutor, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.annotation.tailrec
@@ -98,6 +98,9 @@ trait HostMemoryBuffersWithMetaDataBase extends AutoCloseable {
   def memBuffersAndSizes: Array[SingleHMBAndMeta]
   // Total bytes read
   def bytesRead: Long
+
+  private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] =
+    memBuffersAndSizes.iterator.flatMap(_.hmbs.iterator).toList
 
   // Time spent on filtering
   private var _filterTime: Long = 0L
@@ -180,8 +183,32 @@ trait HostMemoryBuffersWithMetaDataBase extends AutoCloseable {
   // This close method is idempotent, since both SingleHMBAndMeta.close and releaseResource
   // keep idempotent.
   override def close(): Unit = {
-    memBuffersAndSizes.safeClose()
-    releaseResource()
+    try memBuffersAndSizes.safeClose() finally releaseResource()
+  }
+}
+
+/** One file split is the scheduling unit, including all its compressed chunks. */
+private[rapids] abstract class FileReadRunner(context: TaskContext, splitSize: Long)
+    extends MemoryBoundedAsyncRunner[HostMemoryBuffersWithMetaDataBase] {
+  override def sparkTaskContext: Option[TaskContext] = Some(context)
+  override val requiredMemoryBytes: Long = math.max(1L, splitSize)
+
+  // Installed by the bounded pool. Plain executors do not reserve memory.
+  private[rapids] var onReady: HostMemoryBuffersWithMetaDataBase => Unit =
+    (_: HostMemoryBuffersWithMetaDataBase) => ()
+
+  override protected def buildResult(data: HostMemoryBuffersWithMetaDataBase,
+      metrics: AsyncMetrics): AsyncResult[HostMemoryBuffersWithMetaDataBase] = {
+    closeOnExcept(data) { result =>
+      onReady(result)
+      new DecayReleaseResult(result, metrics, () => {
+        if (isHoldingResource) {
+          withStateLock { _ =>
+            if (isHoldingResource) releaseResourceCallback()
+          }
+        }
+      })
+    }
   }
 }
 
@@ -225,7 +252,12 @@ object MultiFileReaderThreadPool extends Logging {
       case boundedConf: MemoryBoundedPoolConf =>
         require(boundedConf.memoryCapacity > 0,
           "The memory capacity of ResourceBoundedThreadExecutor must be set before use")
-        val pool = new HostMemoryPool(boundedConf.memoryCapacity)
+        val pool = Option(TrafficController.getReadInstance)
+          .map { controller =>
+            controller.limitTo(boundedConf.memoryCapacity)
+            new HostMemoryPool(controller)
+          }
+          .getOrElse(new HostMemoryPool(boundedConf.memoryCapacity))
         ResourceBoundedThreadExecutor[HostMemoryBuffersWithMetaDataBase](
           name,
           pool,
@@ -262,6 +294,15 @@ object MultiFileReaderThreadPool extends Logging {
     stageLevelPools.computeIfAbsent(stageId, _ => {
       createThreadPool(s"stage pool of MultiFileReader for stage($stageId)", conf)
     })
+  }
+
+  // A new local Spark application in the same JVM gets a new executor
+  // budget. Do not leave file pools attached to the previous controller.
+  private[rapids] def shutdown(): Unit = synchronized {
+    threadPool.foreach(_.shutdown())
+    threadPool = None
+    stageLevelPools.values().asScala.foreach(_.shutdown())
+    stageLevelPools.clear()
   }
 
   // Tracking the number of running tasks for the current Executor.
@@ -412,7 +453,7 @@ abstract class FilePartitionReaderBase(conf: Configuration, execMetrics: Map[Str
 
   metrics = execMetrics
 
-  protected var isDone: Boolean = false
+  @volatile protected var isDone: Boolean = false
   protected var batchIter: Iterator[ColumnarBatch] = EmptyGpuColumnarBatchIterator
 
   override def get(): ColumnarBatch = {
@@ -474,7 +515,8 @@ object ThreadPoolConfBuilder {
   def apply(conf: RapidsConf): ThreadPoolConfBuilder = {
     new ThreadPoolConfBuilder(
       conf.multiThreadReadNumThreads,
-      conf.enableMultiThreadReadMemoryLimit,
+      conf.enableMultiThreadReadMemoryLimit ||
+        (conf.shuffleAsyncReadEnabled && !conf.shuffleKudoGpuSerializerReadEnabled),
       conf.multiThreadReadMemoryLimit,
       conf.multiThreadReadMemoryAcquireTimeout,
       conf.multiThreadReadStageLevelPool)
@@ -521,6 +563,11 @@ abstract class MultiFileCloudPartitionReaderBase(
   protected type BufferInfo = HostMemoryBuffersWithMetaDataBase
   protected type RunnerResult = AsyncResult[BufferInfo]
 
+  private val maxPendingFiles = if (poolConf.isInstanceOf[MemoryBoundedPoolConf]) {
+    math.min(maxNumFileProcessed, 2)
+  } else {
+    maxNumFileProcessed
+  }
   private var filesToRead = 0
   protected var currentFileHostBuffers: Option[BufferInfo] = None
   protected var combineLeftOverFiles: Option[Array[BufferInfo]] = None
@@ -536,7 +583,6 @@ abstract class MultiFileCloudPartitionReaderBase(
 
   // If I/O eager prefetch is enabled, submit async reading tasks eagerly instead of triggering
   // async reading tasks when the first batch is requested.
-  // TODO: manage the priority of the read tasks, on-demand tasks should have the highest priority
   def eagerPrefetchInit(): Unit = {
     val ctx = TaskContext.get()
     require(ctx != null, "MultiFileCloudPartitionReader should work as a part of Spark task")
@@ -552,8 +598,11 @@ abstract class MultiFileCloudPartitionReaderBase(
     metrics.get("numPartedFiles").foreach(_ += inputFiles.length)
 
     // limit the number we submit at once according to the config if set
-    val limit = math.min(maxNumFileProcessed, inputFiles.length)
+    val limit = math.min(maxPendingFiles, inputFiles.length)
     val tc = TaskContext.get
+    if (tc != null && poolConf.isInstanceOf[MemoryBoundedPoolConf]) {
+      ScalableTaskCompletion.onTaskCompletion(tc)(close())
+    }
     if (!keepReadsInOrder) {
       logDebug("Not keeping reads in order")
       synchronized {
@@ -678,16 +727,15 @@ abstract class MultiFileCloudPartitionReaderBase(
       if (addTaskIfNeeded) addNextTaskIfNeeded()
     } else {
       val file = fileHostBuffers.partitionedFile.filePath
+      // The future no longer owns this split. A decode failure on the first
+      // chunk must release the other chunks and the file's reservation, too.
       batchIter = try {
-        readBatches(fileHostBuffers)
+        closeOnExcept(fileHostBuffers)(readBatches)
       } catch {
         case e@(_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
-          // Skip the rest of this file and clear pending buffers before releasing them.
           currentFileHostBuffers = None
-          withResource(fileHostBuffers) { _ =>
-            logWarning(s"Skipped the corrupted file: $file", e)
-            EmptyGpuColumnarBatchIterator
-          }
+          logWarning(s"Skipped the corrupted file: $file", e)
+          EmptyGpuColumnarBatchIterator
       }
       // the data is copied to GPU so submit another task if we were limited
       if (addTaskIfNeeded) addNextTaskIfNeeded()
@@ -718,10 +766,76 @@ abstract class MultiFileCloudPartitionReaderBase(
     taskRet.data
   }
 
-  /**
-   * While there are files already read into host memory buffers, take up to
-   * threshold size and append to the results ArrayBuffer.
-   */
+  // Keep the future in tasks until ownership has actually transferred. In
+  // particular, a timeout or interrupted GPU reacquisition must not lose it.
+  private def nextFile(waitForFirst: Boolean): Option[BufferInfo] = {
+    val head = tasks.peek()
+    if (head == null) {
+      None
+    } else {
+      def poll(ms: Long): Future[RunnerResult] = {
+        if (keepReadsInOrder) {
+          try {
+            if (!head.isDone) head.get(ms, TimeUnit.MILLISECONDS)
+            head
+          } catch {
+            case _: TimeoutException => null
+            // Propagate the failure only once, after removing the future.
+            case _: ExecutionException => head
+          }
+        } else {
+          fcs.poll(ms, TimeUnit.MILLISECONDS)
+        }
+      }
+
+      def take(): Future[RunnerResult] = {
+        if (keepReadsInOrder) {
+          try {
+            if (!head.isDone) head.get()
+          } catch {
+            case _: ExecutionException => // reported by ready.get() below
+          }
+          head
+        } else {
+          fcs.take()
+        }
+      }
+
+      val combineMs = math.max(0L, combineConf.combineWaitTime)
+      val future = if (!poolConf.isInstanceOf[MemoryBoundedPoolConf]) {
+        if (waitForFirst || keepReadsInOrder) take() else poll(combineMs)
+      } else if (!waitForFirst && combineMs == 0L) {
+        poll(0L)
+      } else {
+        // A combine wait is also a real consumer request. Without promotion
+        // an idle task would always wait out the full combine timeout.
+        if (!head.isDone) {
+          MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf) match {
+            case pool: ResourceBoundedThreadExecutor => pool.requestRead(head)
+            case _ =>
+          }
+        }
+        val graceMs = if (waitForFirst) GpuSemaphore.IO_GRACE_MS
+          else math.min(combineMs, GpuSemaphore.IO_GRACE_MS)
+        val first = poll(graceMs)
+        if (first != null || (!waitForFirst && combineMs <= graceMs)) {
+          first
+        } else {
+          GpuSemaphore.yieldKeepingMemory(TaskContext.get()) {
+            TaskRegistryTracker.withRmmPoolWait {
+              if (waitForFirst) take() else poll(combineMs - graceMs)
+            }
+          }
+        }
+      }
+      Option(future).map { ready =>
+        tasks.remove(ready)
+        filesToRead -= 1
+        convertAsyncResult(ready.get())
+      }
+    }
+  }
+
   private def readReadyFiles(
       initSize: Long,
       initNumRows: Long,
@@ -730,97 +844,31 @@ abstract class MultiFileCloudPartitionReaderBase(
     var currSize = initSize
     var currNumRows = initNumRows
     while (takeMore && !hasMetCombineThreshold(currSize, currNumRows) && filesToRead > 0) {
-      val hmbFuture = if (keepReadsInOrder) {
-        tasks.poll()
-      } else {
-        val fut = fcs.poll()
-        if (fut != null) {
-          tasks.remove(fut)
-        }
-        fut
-      }
-      if (hmbFuture == null) {
-        if (combineConf.combineWaitTime > 0) {
-          // no more are ready, wait to see if any finish within wait time
-          val taskResult = if (keepReadsInOrder) {
-            tasks.poll().get(combineConf.combineWaitTime, TimeUnit.MILLISECONDS)
-          } else {
-            val fut = fcs.poll(combineConf.combineWaitTime, TimeUnit.MILLISECONDS)
-            if (fut == null) {
-              null
-            } else {
-              tasks.remove(fut)
-              fut.get()
-            }
-          }
-          if (taskResult == null) {
-            // no more ready after waiting
-            takeMore = false
-          } else {
-            val hmbAndMeta = convertAsyncResult(taskResult)
-            results.append(hmbAndMeta)
-            currSize += hmbAndMeta.memBuffersAndSizes.map(_.bytes).sum
-            filesToRead -= 1
-          }
-        } else {
-          // wait time is <= 0
-          takeMore = false
-        }
-      } else {
-        val hmbWithMeta = convertAsyncResult(hmbFuture.get())
-        results.append(hmbWithMeta)
-        currSize += hmbWithMeta.memBuffersAndSizes.map(_.bytes).sum
-        currNumRows += hmbWithMeta.memBuffersAndSizes.map(_.numRows).sum
-        filesToRead -= 1
+      nextFile(waitForFirst = false) match {
+        case Some(meta) =>
+          results.append(meta)
+          currSize += meta.memBuffersAndSizes.map(_.bytes).sum
+          currNumRows += meta.memBuffersAndSizes.map(_.numRows).sum
+        case None => takeMore = false
       }
     }
   }
 
   private def getNextBuffersAndMetaAndCombine(): HostMemoryBuffersWithMetaDataBase = {
-    var sizeRead = 0L
-    var numRowsRead = 0L
     closeOnExcept(ArrayBuffer[HostMemoryBuffersWithMetaDataBase]()) { results =>
-      readReadyFiles(0, 0, results)
-      if (results.isEmpty) {
-        // none were ready yet so wait as long as need for first one
-        val hostBuffersWithMeta = if (keepReadsInOrder) {
-          convertAsyncResult(tasks.poll().get())
-        } else {
-          val bufMetaFut = fcs.take()
-          tasks.remove(bufMetaFut)
-          convertAsyncResult(bufMetaFut.get())
-        }
-        // Own the result before inspecting its metadata, which may itself throw.
-        results.append(hostBuffersWithMeta)
-        sizeRead += hostBuffersWithMeta.memBuffersAndSizes.map(_.bytes).sum
-        numRowsRead += hostBuffersWithMeta.memBuffersAndSizes.map(_.numRows).sum
-
-        filesToRead -= 1
-        // since we had to wait for one to be ready,
-        // check if more are ready as well
-        readReadyFiles(sizeRead, numRowsRead, results)
-      }
+      val first = nextFile(waitForFirst = true).get
+      results.append(first)
+      readReadyFiles(first.memBuffersAndSizes.map(_.bytes).sum,
+        first.memBuffersAndSizes.map(_.numRows).sum, results)
       combineHMBs(results.toArray)
     }
-  }
-
-  private def getNextBuffersAndMetaSingleFile(): HostMemoryBuffersWithMetaDataBase = {
-    val taskResult = if (keepReadsInOrder) {
-      tasks.poll().get()
-    } else {
-      val bufMetaFut = fcs.take()
-      tasks.remove(bufMetaFut)
-      bufMetaFut.get()
-    }
-    filesToRead -= 1
-    convertAsyncResult(taskResult)
   }
 
   private def getNextBuffersAndMeta(): HostMemoryBuffersWithMetaDataBase = {
     if (canUseCombine) {
       getNextBuffersAndMetaAndCombine()
     } else {
-      getNextBuffersAndMetaSingleFile()
+      nextFile(waitForFirst = true).get
     }
   }
 
@@ -957,7 +1005,11 @@ abstract class MultiFileCloudPartitionReaderBase(
   }
 
   private def addNextTaskIfNeeded(): Unit = {
-    if (tasksToRun.nonEmpty && !isDone) {
+    // A combine can drain the whole queue. Refill all available slots even
+    // when the file count exceeds the configured per-task parallelism.
+    var slots = maxPendingFiles - tasks.size()
+    while (slots > 0 && tasksToRun.nonEmpty && !isDone) {
+      slots -= 1
       val runner = tasksToRun.dequeue()
       if (!keepReadsInOrder) {
         val futureRunner = fcs.submit(runner)

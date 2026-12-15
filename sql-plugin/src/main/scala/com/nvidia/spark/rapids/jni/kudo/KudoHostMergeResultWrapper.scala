@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -47,6 +47,9 @@ case class KudoHostMergeResultWrapper private(
     }
   }
 
+  override private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] =
+    Seq(spillableHostBuffer)
+
   /** Get the data size */
   override def getDataSize: Long = spillableHostBuffer.length
 
@@ -54,11 +57,16 @@ case class KudoHostMergeResultWrapper private(
 }
 
 object KudoHostMergeResultWrapper {
-  def apply(inner: KudoHostMergeResult): KudoHostMergeResultWrapper = {
-    KudoHostMergeResultWrapper(inner.getSchema, inner.getColumnInfoList,
-      SpillableHostBuffer(inner.getHostBuf,
-        inner.getHostBuf.getLength, SpillPriorities.ACTIVE_BATCHING_PRIORITY
-      )
-    )
+  def apply(inner: KudoHostMergeResult): KudoHostMergeResultWrapper = apply(inner, prefetch = false)
+
+  private[rapids] def apply(inner: KudoHostMergeResult,
+      prefetch: Boolean): KudoHostMergeResultWrapper = {
+    val buf = inner.getHostBuf
+    val spillable = if (prefetch) {
+      SpillableHostBuffer.forPrefetch(buf)
+    } else {
+      SpillableHostBuffer(buf, buf.getLength, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    KudoHostMergeResultWrapper(inner.getSchema, inner.getColumnInfoList, spillable)
   }
 }

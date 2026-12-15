@@ -722,8 +722,12 @@ trait HostSpillableHandle[T <: AutoCloseable] extends SpillableHandle {
 }
 
 object SpillableHostBufferHandle extends Logging {
-  def apply(hmb: HostMemoryBuffer): SpillableHostBufferHandle = {
+  def apply(hmb: HostMemoryBuffer): SpillableHostBufferHandle = apply(hmb, prefetch = false)
+
+  private[rapids] def apply(hmb: HostMemoryBuffer, prefetch: Boolean): SpillableHostBufferHandle = {
     val handle = new SpillableHostBufferHandle(hmb.getLength, host = Some(hmb))
+    // Set before insertion. Worker threads otherwise inherit the highest priority.
+    if (prefetch) handle.taskPriority = Long.MinValue
     SpillFramework.stores.hostStore.trackNoSpill(handle)
     handle
   }
@@ -767,6 +771,10 @@ class SpillableHostBufferHandle private (
   extends HostSpillableHandle[HostMemoryBuffer] {
 
   override val approxSizeInBytes: Long = sizeInBytes
+
+  private[rapids] def residentBytes: Long = synchronized {
+    if (host.isDefined) sizeInBytes else 0L
+  }
 
   private[spill] override def spillable: Boolean = synchronized {
     if (super.spillable) {
@@ -1937,6 +1945,13 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
 
   private[spill] var totalSize: Long = 0L
 
+  private[rapids] def markPrefetched(handle: SpillableHostBufferHandle): Unit = synchronized {
+    if (handle.taskPriority != Long.MinValue) {
+      handle.taskPriority = Long.MinValue
+      handles.priorityUpdated(handle)
+    }
+  }
+
   private def tryTrack(handle: HostSpillableHandle[_]): Boolean = {
     if (maxSize.isEmpty || handle.approxSizeInBytes == 0) {
       super.doTrack(handle)
@@ -2192,6 +2207,37 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
 }
 
 class SpillableDeviceStore extends SpillableStore[DeviceStoreHandle] {
+  // Approximate residency by owning task, using the same sizes and membership
+  // as the spill planner. A failed spill leaves the handle in the store.
+  private val resident = mutable.HashMap.empty[Long, Long]
+
+  private[rapids] def residentBytes(taskId: Long): Long = synchronized {
+    resident.getOrElse(taskId, 0L)
+  }
+
+  override def track(handle: DeviceStoreHandle): Unit = synchronized {
+    if (doTrack(handle)) {
+      handle.taskId.foreach { id =>
+        resident.update(id, residentBytes(id) + handle.approxSizeInBytes)
+      }
+    }
+  }
+
+  override def remove(handle: DeviceStoreHandle): Unit = synchronized {
+    if (doRemove(handle)) {
+      handle.taskId.foreach { id =>
+        val remaining = residentBytes(id) - handle.approxSizeInBytes
+        if (remaining == 0) resident.remove(id) else resident.update(id, remaining)
+      }
+    }
+  }
+
+  override def close(): Unit = {
+    try super.close() finally synchronized {
+      resident.clear()
+    }
+  }
+
   override protected def spillNvtxRange: NvtxId = NvtxRegistry.DEVICE_SPILL
 
   protected def synchronizeDevice(): Unit = Cuda.deviceSynchronize()
@@ -2220,6 +2266,8 @@ class SpillableDeviceStore extends SpillableStore[DeviceStoreHandle] {
         case t: Throwable => failure = SpillFramework.addFailure(failure, t)
       }
     }
+    // Never take the semaphore lock while holding a store or handle monitor.
+    GpuSemaphore.deviceSpilled()
     if (failure != null) throw failure
   }
 }

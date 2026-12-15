@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,8 @@ package com.nvidia.spark.rapids.io.async
 import java.util.concurrent.{BlockingQueue, Callable, Future, FutureTask, PriorityBlockingQueue, RunnableFuture, ThreadFactory, ThreadPoolExecutor, TimeUnit}
 
 import com.google.common.util.concurrent.ThreadFactoryBuilder
+import com.nvidia.spark.rapids.{FileReadRunner, HostMemoryBuffersWithMetaDataBase}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -29,7 +31,7 @@ import org.apache.spark.util.TaskCompletionListener
  * A RapidsFutureTask wrapper is used by ResourceBoundedThreadExecutor to manage the execution of
  * resource-aware asynchronous tasks. It allows the executor to:
  *   - Track whether the task is currently holding a resource.
- *   - [NOT enabled] Adjust the task's scheduling priority dynamically.
+ *   - Promote the file awaited by a scan consumer.
  *   - Mark completion and exception state for robust scheduling and error handling.
  *   - Integrate with resource management callbacks for proper resource release.
  *
@@ -38,6 +40,8 @@ import org.apache.spark.util.TaskCompletionListener
  */
 class RapidsFutureTask[T](val runner: AsyncRunner[T])
     extends FutureTask[AsyncResult[T]](runner) with Logging {
+
+  @volatile private[async] var demanded = false
 
   override def run(): Unit = runner.withStateLock { rr =>
     rr.getState match {
@@ -50,14 +54,19 @@ class RapidsFutureTask[T](val runner: AsyncRunner[T])
         // quietly by FutureTask and recorded internally by `setException`.
         // Note: `super.isDone` is also true even if the task finished unsuccessfully. Therefore,
         // we need to check `rr.result` as well to determine if the task completed successfully
-        if (rr.result.nonEmpty && super.isDone) {
+        if (isCancelled) {
+          // FutureTask discards results produced after cancel(false). The scan
+          // cannot see them, so release any buffers here, under the state lock.
+          rr.setState(Cancelled)
+          rr.result.foreach(_.data match {
+            case data: HostMemoryBuffersWithMetaDataBase => data.safeClose()
+            case _ =>
+          })
+        } else if (rr.result.nonEmpty && super.isDone) {
           // runner.call has completed successfully
           rr.setState(Completed)
         } else if (runner.getState.isInstanceOf[ExecFailed]) {
           // runner.call has failed and the exception has been caught by setException
-        } else if (isCancelled) {
-          // the FutureTask was cancelled during execution by `cancel()`
-          rr.setState(Cancelled)
         } else {
           // Failed due to unexpected exceptions
           val ex = new IllegalStateException("runner failed unexpectedly")
@@ -107,7 +116,11 @@ class RapidsFutureTask[T](val runner: AsyncRunner[T])
  */
 class RapidsFutureTaskComparator[T] extends java.util.Comparator[RapidsFutureTask[T]] {
   override def compare(o1: RapidsFutureTask[T], o2: RapidsFutureTask[T]): Int = {
-    o2.runner.priority.compareTo(o1.runner.priority)
+    if (o1.demanded != o2.demanded) {
+      if (o1.demanded) -1 else 1
+    } else {
+      o2.runner.priority.compareTo(o1.runner.priority)
+    }
   }
 }
 
@@ -195,6 +208,19 @@ class ResourceBoundedThreadExecutor(mgr: ResourcePool,
     }
   }
 
+  // A scan can need a result before its first GPU acquisition. Reinsert it to
+  // restore heap order if it is queued, or wake the worker waiting on admission.
+  private[rapids] def requestRead(future: Future[_]): Unit = future match {
+    case task: RapidsFutureTask[_] if !task.demanded =>
+      task.demanded = true
+      if (workQueue.remove(task)) workQueue.add(task)
+      mgr match {
+        case pool: HostMemoryPool => pool.wakeReaders()
+        case _ =>
+      }
+    case _ =>
+  }
+
   override def beforeExecute(t: Thread, r: Runnable): Unit = {
     val futTask = parseFutureTask(r)
 
@@ -206,10 +232,13 @@ class ResourceBoundedThreadExecutor(mgr: ResourcePool,
       }
 
       // Check the runner state
+      if (futTask.isCancelled) rr.setState(Cancelled)
       rr.getState match {
         // Cancelled case: Cancelled -> ScheduleFailed
         case Cancelled =>
-          rr.setState(ScheduleFailed(new IllegalStateException("cancelled")))
+          if (!futTask.isCancelled) {
+            rr.setState(ScheduleFailed(new IllegalStateException("cancelled")))
+          }
           logWarning(s"Runner being cancelled ahead of execution: $rr")
 
         // The main path: Init -> Pending -> Running | Pending | ScheduleFailed
@@ -221,7 +250,15 @@ class ResourceBoundedThreadExecutor(mgr: ResourcePool,
             setupReleaseCallback(futTask)
           }
           // Talk to the ResourcePool to acquire resource for the runner
-          val acqStatus = mgr.acquireResource(rr, timeoutMs)
+          val start = System.nanoTime()
+          val acqStatus = mgr match {
+            case pool: HostMemoryPool if rr.isInstanceOf[FileReadRunner] =>
+              // Avoid pinning every worker behind speculative reads while a
+              // demanded read waits in the work queue.
+              val waitMs = if (futTask.demanded) timeoutMs else math.min(timeoutMs, 10L)
+              pool.acquireRunner(rr, waitMs, () => futTask.demanded)
+            case _ => mgr.acquireResource(rr, timeoutMs)
+          }
           // Update the runner state based on the acquisition result
           acqStatus match {
             // Proceed to execution: Pending -> Running
@@ -234,6 +271,7 @@ class ResourceBoundedThreadExecutor(mgr: ResourcePool,
               logError(s"$ex [$rr]")
             // Bypass the execution: Pending -> Pending
             case AcquireFailed =>
+              futTask.scheduleTime += System.nanoTime() - start
           }
 
         // Unexpected states
@@ -289,7 +327,6 @@ class ResourceBoundedThreadExecutor(mgr: ResourcePool,
           // Only runners in (`Completed`, `ExecFailed`, `Cancelled`) may hold resource
           require(!rr.isHoldingResource, s"Pending state should NOT hold Resource: $rr")
           // Requeue runners which failed to acquire resource and bypassed the execution.
-          futTask.scheduleTime += timeoutMs * 1000000L
           rr.setState(Init(firstTime = false)) // reset to Init state for re-scheduling
           // Re-add the task to the work queue for re-execution
           if (!workQueue.add(futTask)) {
@@ -351,7 +388,12 @@ class ResourceBoundedThreadExecutor(mgr: ResourcePool,
     // Register a callback to ensure the AsyncRunner being fully closed when the Spark task
     // completes, regardless of whether the task succeeds or fails. This is a safety net to
     // prevent resource leaks in case that Spark task is killed or fails unexpectedly.
-    fut.runner.sparkTaskContext.foreach { ctx =>
+    // The file reader owns all its futures and cancels them together on task
+    // completion. A separate listener per file could report an early LIMIT
+    // as a failed read before the reader gets a chance to cancel its futures.
+    val context = fut.runner.sparkTaskContext
+      .filterNot(_ => fut.runner.isInstanceOf[FileReadRunner])
+    context.foreach { ctx =>
       ctx.addTaskCompletionListener(new TaskCompletionListener {
         override def onTaskCompletion(context: TaskContext): Unit = {
           if (context.isInterrupted()) {

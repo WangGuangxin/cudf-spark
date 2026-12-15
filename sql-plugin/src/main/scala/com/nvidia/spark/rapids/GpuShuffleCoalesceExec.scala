@@ -17,7 +17,6 @@
 package com.nvidia.spark.rapids
 
 import java.util
-import java.util.concurrent.{Future, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
@@ -30,7 +29,7 @@ import com.nvidia.spark.rapids.GpuMetric.{ASYNC_READ_TIME, SYNC_READ_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitTargetSizeInHalfGpu, withRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
-import com.nvidia.spark.rapids.io.async.{ThrottlingExecutor, TrafficController}
+import com.nvidia.spark.rapids.io.async.TrafficController
 import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, KudoHostMergeResultWrapper, KudoSerializer}
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
@@ -42,7 +41,7 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.execution.GpuCustomShuffleReaderExec
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -97,9 +96,19 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
     val targetSize = targetBatchByteSize
     val dataTypes = GpuColumnVector.extractTypes(schema)
     val readOption = CoalesceReadOption(conf)
+    val localRead = child match {
+      case reader: GpuCustomShuffleReaderExec => readOption.useAsync && reader.isLocalReader
+      case _ => false
+    }
 
     child.executeColumnar().mapPartitions { iter =>
-      getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes,
+      val batchSize = if (localRead) {
+        localReadBatchSize(targetSize, TrafficController.getReadInstance.capacity,
+          GpuDeviceManager.getNumCores)
+      } else {
+        targetSize
+      }
+      getGpuShuffleCoalesceIterator(iter, batchSize, dataTypes,
         readOption, metricsMap)
     }
   }
@@ -111,9 +120,9 @@ case class CoalesceReadOption private(
 
 object CoalesceReadOption extends Logging {
 
-  private def resolveUseAsync(kudoMode: RapidsConf.ShuffleKudoMode.Value,
+  private def resolveUseAsync(gpuKudo: Boolean,
       useAsync: Boolean): Boolean = {
-    if (useAsync && kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
+    if (useAsync && gpuKudo) {
       logWarning("Both shuffle async read and kudo GPU mode are enabled. These configurations " +
         "should not be set together. Giving precedence to GPU kudo mode and disabling async read.")
       false
@@ -127,13 +136,15 @@ object CoalesceReadOption extends Logging {
     val kudoMode = RapidsConf.ShuffleKudoMode.withName(RapidsConf.SHUFFLE_KUDO_READ_MODE.get(conf))
     val useAsync = RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.get(conf)
 
-    val finalUseAsync = resolveUseAsync(kudoMode, useAsync)
+    val finalUseAsync = resolveUseAsync(
+      kudoEnabled && kudoMode == RapidsConf.ShuffleKudoMode.GPU, useAsync)
 
     CoalesceReadOption(kudoEnabled, kudoMode, finalUseAsync)
   }
 
   def apply(conf: RapidsConf): CoalesceReadOption = {
-    val finalUseAsync = resolveUseAsync(conf.shuffleKudoReadMode, conf.shuffleAsyncReadEnabled)
+    val finalUseAsync = resolveUseAsync(
+      conf.shuffleKudoGpuSerializerReadEnabled, conf.shuffleAsyncReadEnabled)
     CoalesceReadOption(conf.shuffleKudoSerializerEnabled, conf.shuffleKudoReadMode, finalUseAsync)
   }
 }
@@ -187,6 +198,17 @@ object GpuShuffleCoalesceUtils {
     }
   }
 
+  private val DefaultMinSplitSize = 10L * 1024 * 1024
+
+  // An AQE local mapper block can contain many serialized tables. Give concurrent
+  // readers room to start, including both input and concat output in each share.
+  // Limit the actual coalesce target as well as the reservation. The compressed
+  // block length alone does not bound the size of the tables in memory.
+  private[rapids] def localReadBatchSize(target: Long, budget: Long, cores: Int): Long = {
+    val share = budget / math.max(cores, 1) / 2
+    math.min(target, math.max(DefaultMinSplitSize, share))
+  }
+
   /**
    * Return an iterator that will pull in batches from the input iterator,
    * concatenate them up to the "targetSize" and move the concatenated result
@@ -211,7 +233,7 @@ object GpuShuffleCoalesceUtils {
       readOption: CoalesceReadOption,
       metricsMap: Map[String, GpuMetric],
       prefetchFirstBatch: Boolean = false,
-      minSplitSize: Long = 10L * 1024 * 1024): Iterator[ColumnarBatch] = {
+      minSplitSize: Long = DefaultMinSplitSize): Iterator[ColumnarBatch] = {
     val concatTimeMetric = metricsMap(GpuMetric.CONCAT_TIME)
     val inBatchesMetric = metricsMap(GpuMetric.NUM_INPUT_BATCHES)
     val inRowsMetric = metricsMap(GpuMetric.NUM_INPUT_ROWS)
@@ -225,13 +247,15 @@ object GpuShuffleCoalesceUtils {
           inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
       } else {
         new KudoHostShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
-          inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
+          inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize,
+          readOption.useAsync)
       }
     } else {
       new HostShuffleCoalesceIterator(iter, targetSize, concatTimeMetric, inBatchesMetric,
-        inRowsMetric, readThrottlingMetric)
+        inRowsMetric, readThrottlingMetric, readOption.useAsync)
     }
-    val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (prefetchFirstBatch) {
+    val bufferOnTask = prefetchFirstBatch && !readOption.useAsync
+    val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (bufferOnTask) {
       val bufferedIter = new CloseableBufferedIterator(hostIter)
       NvtxRegistry.SHUFFLE_FETCH_FIRST_BATCH {
         // Force a coalesce of the first batch before we grab the GPU semaphore
@@ -242,10 +266,16 @@ object GpuShuffleCoalesceUtils {
       hostIter
     }
     if (readOption.useAsync) {
-      new GpuShuffleAsyncCoalesceIterator(
+      val async = new GpuShuffleAsyncCoalesceIterator(
         maybeBufferedIter.asInstanceOf[Iterator[CoalescedHostResult]], dataTypes, targetSize,
         outBatchesMetric, outRowsMetric, metricsMap(ASYNC_READ_TIME), opTimeMetric,
         readThrottlingMetric)
+      if (prefetchFirstBatch) {
+        NvtxRegistry.SHUFFLE_FETCH_FIRST_BATCH {
+          async.hasNext
+        }
+      }
+      async
     } else {
       if (readOption.kudoEnabled && readOption.kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
         new GpuColumnarBatchMetricIterator(
@@ -277,6 +307,8 @@ object GpuShuffleCoalesceUtils {
  * A trait representing the shuffle coalesced result by the Shuffle coalesce iterator.
  */
 trait CoalescedHostResult extends AutoCloseable {
+  private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] = Seq.empty
+
   /** Convert itself to a GPU batch */
   def toGpuBatch(dataTypes: Array[DataType]): ColumnarBatch
 
@@ -308,7 +340,33 @@ class JCudfCoalescedHostResult(hostConcatResult: HostConcatResult) extends Coale
   override def getDataSize: Long = hostConcatResult.getTableHeader.getDataLen
 }
 
-class JCudfTableOperator
+private class SpillableJCudfResult(result: HostConcatResult) extends CoalescedHostResult {
+  private val header = result.getTableHeader
+  // Transfer ownership of the sole buffer in HostConcatResult to the spill store.
+  private val buffer = SpillableHostBuffer.forPrefetch(result.getHostBuffer)
+
+  override private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] = Seq(buffer)
+
+  override def getDataSize: Long = buffer.length
+
+  override def toGpuBatch(dataTypes: Array[DataType]): ColumnarBatch =
+    withRetryNoSplit {
+      withResource(new HostConcatResult(header, buffer.getHostBuffer())) { materialized =>
+        cudf_utils.HostConcatResultUtil.getColumnarBatch(materialized, dataTypes)
+      }
+    }
+
+  override def close(): Unit = buffer.safeClose()
+}
+
+// Only the first input can come from the previous read's lookahead.
+private class SpillableSerializedColumn(table: SerializedTableColumn)
+    extends SerializedTableColumn(table.header, null) {
+  val buffer: SpillableHostBuffer = SpillableHostBuffer.forPrefetch(table.hostBuffer)
+  override def close(): Unit = buffer.safeClose()
+}
+
+class JCudfTableOperator(prefetch: Boolean = false)
   extends SerializedTableOperator[SerializedTableColumn, CoalescedHostResult] {
   override def getDataLen(table: SerializedTableColumn): Long = table.header.getDataLen
 
@@ -322,9 +380,16 @@ class JCudfTableOperator
       cudf_utils.HostConcatResultUtil.rowsOnlyHostConcatResult(totalRowsNum)
     } else {
       val (headers, buffers) = tables.map(t => (t.header, t.hostBuffer)).unzip
-      JCudfSerialization.concatToHostBuffer(headers, buffers)
+      tables.head match {
+        case first: SpillableSerializedColumn =>
+          withResource(first.buffer.getHostBuffer()) { materialized =>
+            buffers(0) = materialized
+            JCudfSerialization.concatToHostBuffer(headers, buffers)
+          }
+        case _ => JCudfSerialization.concatToHostBuffer(headers, buffers)
+      }
     }
-    new JCudfCoalescedHostResult(ret)
+    if (prefetch) new SpillableJCudfResult(ret) else new JCudfCoalescedHostResult(ret)
   }
 }
 
@@ -338,7 +403,7 @@ case class RowCountOnlyMergeResult(rowCount: Int) extends CoalescedHostResult {
   override def close(): Unit = { /* Holds only a row count; no buffers to close */ }
 }
 
-class KudoTableOperator(kudo: Option[KudoSerializer])
+class KudoTableOperator(kudo: Option[KudoSerializer], prefetch: Boolean = false)
   extends SerializedTableOperator[KudoSerializedTableColumn, CoalescedHostResult] {
   require(kudo != null, "kudo serializer should not be null")
 
@@ -360,7 +425,7 @@ class KudoTableOperator(kudo: Option[KudoSerializer])
       // "lock" all input tables in memory before merge
       withResource(columns.safeMap(_.spillableKudoTable.makeKudoTable)) { kudoTables =>
         val result = kudo.get.mergeOnHost(kudoTables)
-        KudoHostMergeResultWrapper(result)
+        KudoHostMergeResultWrapper(result, prefetch)
       }
     }
   }
@@ -469,6 +534,12 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
 ) extends Iterator[R] with AutoCloseable {
   protected[this] val serializedTables = new util.ArrayDeque[T]
+  private var inputExhausted = false
+
+  // Only the producer calls this. Do not probe upstream to find EOF: hasNext
+  // can itself fetch a block and must run under a reservation.
+  private[rapids] def exhausted: Boolean =
+    inputExhausted && serializedTables.isEmpty && pendingResultIter.isEmpty
   @volatile protected[this] var numTablesInBatch: Int = 0
   @volatile protected[this] var numRowsInBatch: Int = 0
   @volatile protected[this] var batchByteSize: Long = 0L
@@ -481,16 +552,24 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
       Seq[CloseableTableSeqWithTargetSize[T]]] = None
   protected val minSplitSizeForRetry: Long = minSplitSize
 
-  // Don't install the callback if in a unit test
-  Option(TaskContext.get()).foreach { tc =>
-    onTaskCompletion(tc)(close())
+  // The async producer owns this iterator until it stops. Task callbacks do
+  // not run in a guaranteed order, so a second listener could race a read.
+  if (!useAsync) {
+    Option(TaskContext.get()).foreach(tc => onTaskCompletion(tc)(close()))
   }
 
   override def close(): Unit = {
     val allCloseables = new ArrayBuffer[AutoCloseable]()
     // Collect all serialized tables
     serializedTables.forEach(table => allCloseables += table)
-    // Collect all AutoCloseable results from pending iterator
+    // A split retry may still own tables on its attempt stack. An async
+    // producer has no TaskContext to install the retry iterator's listener.
+    if (useAsync) {
+      pendingResultIter.foreach {
+        case closeable: AutoCloseable => allCloseables += closeable
+        case _ =>
+      }
+    }
     inputIter.foreach(_.foreach {
       case ac: AutoCloseable => allCloseables += ac
       case _ => // non-closeable result
@@ -577,6 +656,8 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
           }
         }
       }
+      // If the batch could still grow, only an upstream EOF ended the loop.
+      inputExhausted = batchCanGrow
     }
   }
 
@@ -587,9 +668,6 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
 
   protected def updateBatchState(): Unit = {
     // Update the stats for the next batch in progress.
-    // Note that the modification of these variables will happen before
-    // the modifications in async bufferNextBatch(), we just need to ensure
-    // their visibility to the next thread.
     numTablesInBatch = serializedTables.size
     batchByteSize = 0
     numRowsInBatch = 0
@@ -630,90 +708,26 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     iter, targetBatchByteSize, concatTimeMetric, inputBatchesMetric,
     inputRowsMetric, readThrottlingMetric, useAsync, minSplitSize) {
 
-  private var executor: Option[ThrottlingExecutor] = None
-
-  // Don't install the callback if in a unit test
-  Option(TaskContext.get()).foreach { tc =>
-    onTaskCompletion(tc)(close())
-  }
-
-  private var bufferingFuture: Option[Future[_]] = None
-
   protected val tableOperator: SerializedTableOperator[T, CoalescedHostResult]
 
-  override def close(): Unit = {
-    super.close()
-    executor.foreach { e =>
-      e.shutdownNow(10, TimeUnit.SECONDS)
-    }
-  }
+  private[rapids] def lookahead: Option[SpillableHostBuffer] = None
 
-  private def concatenateTablesInHost(): CoalescedHostResult = {
-    val input = extractAndUpdateBatch()
-
-    if (useAsync && iter.hasNext) {
-      if (executor.isEmpty) {
-        executor =
-          Some(new ThrottlingExecutor(
-            TrampolineUtil.newDaemonCachedThreadPool(
-              "async buffer thread for " + Thread.currentThread().getName, 1, 1),
-            TrafficController.getReadInstance,
-            stat => {
-              readThrottlingMetric.add(stat.accumulatedThrottleTimeNs)
-            }
-          ))
-      }
-      bufferingFuture = Option(executor.get.submit(
-        () => {
-          NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
-            bufferNextBatch()
-          }
-        },
-        targetBatchByteSize // This is just a estimation, may overestimate.
-      ))
-    }
-
-    concatenateTables(input)
-  }
-
-  override def hasNext: Boolean = {
-    // Check for pending results from splits first
-    if (pendingResultIter.exists(_.hasNext)) {
-      true
-    } else {
-      // Don't do any heavy things here to support the async read by
-      // GpuShuffleAsyncCoalesceIterator.
-      // Suppose "iter.hasNext" reads in only a header which should be small
-      // enough to make this a very lightweight operation.
-      bufferingFuture.isDefined || !serializedTables.isEmpty || iter.hasNext
-    }
-  }
+  // A single async producer owns both hasNext and next. A nested buffer reader
+  // would race upstream access and could wait on its own host reservation.
+  override def hasNext: Boolean =
+    pendingResultIter.exists(_.hasNext) || !serializedTables.isEmpty || iter.hasNext
 
   override def next(): CoalescedHostResult = {
     if (!hasNext) {
       throw new NoSuchElementException("No more host batches to concatenate")
     }
-
-    // Check for pending results from splits first
-    getNextResult() match {
-      case Some(result) => result
-      case None =>
-        // No pending results, proceed with normal concatenation
-        bufferingFuture.map(f => {
-          NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
-            f.get()
-          }
-        }).getOrElse({
-          NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
-            bufferNextBatch()
-          }
-        }
-        )
-        bufferingFuture = None
-
-        NvtxRegistry.SHUFFLE_CONCAT_CPU {
-          concatenateTablesInHost()
-        }
+    getNextResult().getOrElse {
+      NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
+        bufferNextBatch()
+      }
+      NvtxRegistry.SHUFFLE_CONCAT_CPU {
+        concatenateTables(extractAndUpdateBatch())
+      }
     }
   }
 }
@@ -781,10 +795,18 @@ class HostShuffleCoalesceIterator(
     concatTimeMetric: GpuMetric = NoopMetric,
     inputBatchesMetric: GpuMetric = NoopMetric,
     inputRowsMetric: GpuMetric = NoopMetric,
-    readThrottlingMetric: GpuMetric = NoopMetric)
+    readThrottlingMetric: GpuMetric = NoopMetric,
+    prefetch: Boolean = false)
   extends HostCoalesceIteratorBase[SerializedTableColumn](iter, targetBatchSize,
-    concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric) {
-  override protected val tableOperator = new JCudfTableOperator
+    concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric, prefetch) {
+  override protected val tableOperator = new JCudfTableOperator(prefetch)
+
+  override private[rapids] def lookahead: Option[SpillableHostBuffer] =
+    Option(serializedTables.peekFirst()).filter(_.hostBuffer != null).map { _ =>
+      val column = new SpillableSerializedColumn(serializedTables.removeFirst())
+      serializedTables.addFirst(column)
+      column.buffer
+    }
 }
 
 class KudoHostShuffleCoalesceIterator(
@@ -796,11 +818,14 @@ class KudoHostShuffleCoalesceIterator(
     inputRowsMetric: GpuMetric = NoopMetric,
     readThrottlingMetric: GpuMetric = NoopMetric,
     readOption: CoalesceReadOption,
-    minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
-    )
+    minSplitSize: Long = 10L * 1024 * 1024, // 10 MB default
+    prefetch: Boolean = false)
   extends HostCoalesceIteratorBase[KudoSerializedTableColumn](iter,
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
-    readThrottlingMetric, readOption.useAsync, minSplitSize) {
+    readThrottlingMetric, prefetch, minSplitSize) {
+
+  override private[rapids] def lookahead: Option[SpillableHostBuffer] =
+    Option(serializedTables.peekFirst()).flatMap(col => Option(col.spillableKudoTable.shb))
 
   override protected val tableOperator = {
     val kudoSer = if (dataTypes.nonEmpty) {
@@ -808,7 +833,7 @@ class KudoHostShuffleCoalesceIterator(
     } else {
       None
     }
-    new KudoTableOperator(kudoSer)
+    new KudoTableOperator(kudoSer, prefetch)
   }
 
   // Create the byte-size-based split policy after tableOperator is initialized

@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids
 import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryNoSplit, SizeProvider}
-import com.nvidia.spark.rapids.spill.{SpillableColumnarBatchFromBufferHandle, SpillableColumnarBatchHandle, SpillableCompressedColumnarBatchHandle, SpillableDeviceBufferHandle, SpillableHostBufferHandle, SpillableHostColumnarBatchHandle, SpillableTableHandle}
+import com.nvidia.spark.rapids.spill.{SpillableColumnarBatchFromBufferHandle, SpillableColumnarBatchHandle, SpillableCompressedColumnarBatchHandle, SpillableDeviceBufferHandle, SpillableHostBufferHandle, SpillableHostColumnarBatchHandle, SpillableTableHandle, SpillFramework}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.types.DataType
@@ -481,6 +481,16 @@ class SpillableHostBuffer(handle: SpillableHostBufferHandle,
     handle.materialize()
   }
 
+  private[rapids] def markPrefetched(): Unit =
+    SpillFramework.stores.hostStore.markPrefetched(handle)
+
+  private[rapids] def residentBytes: Long = handle.residentBytes
+
+  private[rapids] def spillForPrefetch(): Long = {
+    com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
+    try handle.spill() finally com.nvidia.spark.rapids.jni.RmmSpark.spillRangeDone()
+  }
+
   /**
    * Copy this buffer's bytes into `dst` at `dstOffset` without allocating.
    */
@@ -525,6 +535,11 @@ object SpillableBuffer {
 }
 
 object SpillableHostBuffer {
+  private[rapids] def forPrefetch(buffer: HostMemoryBuffer): SpillableHostBuffer =
+    closeOnExcept(buffer) { buf =>
+      new SpillableHostBuffer(SpillableHostBufferHandle(buf, prefetch = true), buf.getLength)
+    }
+
 
   /**
    * Create a new SpillableBuffer.

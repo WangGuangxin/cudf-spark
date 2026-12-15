@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric.{BUFFER_TIME, FILTER_TIME, HYBRID_SCAN_FOOTER_PARSE_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.io.async.{AsyncMetrics, AsyncRunner, DecayReleaseResult, MemoryBoundedAsyncRunner}
+import com.nvidia.spark.rapids.io.async.AsyncRunner
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import org.apache.hadoop.conf.Configuration
@@ -100,6 +100,9 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
       override val memBuffersAndSizes: Array[SingleHMBAndMeta],
       override val bytesRead: Long)
     extends HybridResult {
+    override private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] =
+      footer +: super.prefetchBuffers
+
     /** The single spillable buffer holding every column chunk. */
     def chunkBuffer: SpillableHostBuffer = memBuffersAndSizes.head.hmbs.head
 
@@ -158,26 +161,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   private class ReadBatchRunner(
       file: PartitionedFile,
       conf: Configuration,
-      taskContext: TaskContext) extends MemoryBoundedAsyncRunner[BufferInfo] with Logging {
-
-    override def sparkTaskContext: Option[TaskContext] = Some(taskContext)
-
-    // The fetched size is not known before planning, so budget the split's raw size.
-    override val requiredMemoryBytes: Long = file.length
-
-    // The result holds its buffers until the task thread decodes them, so the budget is released
-    // by callback rather than as soon as the result is handed over.
-    override protected def buildResult(resultData: BufferInfo,
-        metrics: AsyncMetrics): RunnerResult = {
-      val releaseCallback: () => Unit = () => {
-        if (this.isHoldingResource) {
-          this.withStateLock { _ =>
-            this.releaseResourceCallback()
-          }
-        }
-      }
-      new DecayReleaseResult[BufferInfo](resultData, metrics, releaseCallback)
-    }
+      taskContext: TaskContext) extends FileReadRunner(taskContext, file.length) with Logging {
 
     override def callImpl(): HostMemoryBuffersWithMetaDataBase = {
       TrampolineUtil.setTaskContext(taskContext)

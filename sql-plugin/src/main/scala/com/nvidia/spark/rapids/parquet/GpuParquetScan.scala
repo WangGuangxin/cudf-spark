@@ -2991,11 +2991,6 @@ abstract class AbstractMultiFileCloudParquetPartitionReader(
     keepReadsInOrder, combineConf)
   with ParquetPartitionReaderBase {
 
-  // TODO: replace the config maxNumFileProcessed with the dynamic resource bounded controller,
-  // after the ResourceBoundedThreadPool are supported for all readers.
-  require(files.length <= maxNumFileProcessed,
-    "maxNumFileProcessed should be NOT applied for MultiFileCloudParquetPartitionReader")
-
   def checkIfNeedToSplit(current: HostMemoryBuffersWithMetaData,
       next: HostMemoryBuffersWithMetaData): Boolean = {
 
@@ -3300,28 +3295,7 @@ abstract class AbstractMultiFileCloudParquetPartitionReader(
   private class ReadBatchRunner(
       file: PartitionedFile,
       filterFunc: PartitionedFile => ParquetFileInfoWithBlockMeta,
-      taskContext: TaskContext) extends MemoryBoundedAsyncRunner[BufferInfo] with Logging {
-
-    // Set TaskContext in terms of an AsyncRunner
-    override def sparkTaskContext: Option[TaskContext] = Some(taskContext)
-
-    // We don't know the actual file buffer size after column pruning and row-group filtering
-    // before reading, so we just use the raw size as the resource requirement.
-    override val requiredMemoryBytes: Long = file.length
-
-    // BufferInfo will not be closed until it is transferred onto device side. So, builds
-    // DecayReleaseResult with a release callback rather than FastReleaseResult.
-    override protected def buildResult(resultData: BufferInfo,
-        metrics: AsyncMetrics): RunnerResult = {
-      val releaseCallback: () => Unit = () => {
-        if (this.isHoldingResource) {
-          this.withStateLock { _ =>
-            this.releaseResourceCallback()
-          }
-        }
-      }
-      new DecayReleaseResult[BufferInfo](resultData, metrics, releaseCallback)
-    }
+      taskContext: TaskContext) extends FileReadRunner(taskContext, file.length) with Logging {
 
     private var blockChunkIter: BufferedIterator[BlockMetaData] = null
 

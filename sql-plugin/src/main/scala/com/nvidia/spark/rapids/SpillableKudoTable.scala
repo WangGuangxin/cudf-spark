@@ -22,7 +22,7 @@ import com.nvidia.spark.rapids.jni.kudo.KudoTableHeader
 
 class SpillableKudoTable(val header: KudoTableHeader,
     val length: Long,
-    shb: SpillableHostBuffer)
+    private[rapids] val shb: SpillableHostBuffer)
   extends AutoCloseable {
 
   def makeKudoTable: KudoTable = {

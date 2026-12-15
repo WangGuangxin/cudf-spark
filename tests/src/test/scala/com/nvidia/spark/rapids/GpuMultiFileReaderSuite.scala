@@ -318,14 +318,15 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     }
   }
 
-  private class CorruptFileReader(failingChunk: Int, withHealthyFile: Boolean)
+  private class CorruptFileReader(failingChunk: Int, withHealthyFile: Boolean,
+      skipCorrupt: Boolean = true)
       extends MultiFileCloudParquetPartitionReader(
         null, new Configuration(false), Array.empty,
         _ => throw new UnsupportedOperationException("All files are already pending"),
         true, None, false, 1000, 1L << 20, 1L << 20, 1L << 20, false, 0,
         false, CpuCompressionConfig.disabled(), Map.empty, new StructType(),
         new ThreadPoolConfBuilder(1, true, 1L << 20, 10000L, false).build(),
-        1, false, true, false, false, true, CombineConf(1L << 20, 0)) {
+        1, false, skipCorrupt, false, false, true, CombineConf(1L << 20, 0)) {
     val attemptedChunks = ArrayBuffer[Int]()
     val hostBuffers = ArrayBuffer[HostMemoryBuffer]()
     var releasedFiles = 0
@@ -382,6 +383,17 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           throw new IOException("Corrupt chunk")
         }
         Iterator(new ColumnarBatch(Array.empty, rows))
+      }
+    }
+  }
+
+  test("a fatal decode failure releases the entire split and its reservation") {
+    val reader = new CorruptFileReader(1, withHealthyFile = false, skipCorrupt = false)
+    withResource(reader.files) { _ =>
+      withResource(reader) { _ =>
+        intercept[IOException](reader.next())
+        assert(reader.releasedFiles == 1)
+        assert(reader.hostBuffers.forall(_.getRefCount == 0))
       }
     }
   }

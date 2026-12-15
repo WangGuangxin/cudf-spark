@@ -83,7 +83,7 @@ object TrafficController {
   private var writeInstance: TrafficController = _
 
   @GuardedBy("this")
-  private var readInstance: TrafficController = _
+  private var readInstance: UnifiedHostPrefetchController = _
 
   /**
    * Initializes the TrafficController. Currently we have two instances, one for
@@ -102,13 +102,23 @@ object TrafficController {
           }))
     }
     if (readInstance == null) {
-      readInstance = new TrafficController(
-        new HostMemoryThrottle(
-          if (conf.asyncReadMaxInFlightHostMemoryBytes > 0L) {
-            conf.asyncReadMaxInFlightHostMemoryBytes
-          } else {
-            Long.MaxValue
-          }))
+      val configured = conf.asyncReadMaxInFlightHostMemoryBytes
+      val readLimit = if (configured <= 0) {
+        Long.MaxValue
+      } else if (conf.isConfExplicitlySet(
+          RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key)) {
+        configured
+      } else {
+        conf.offHeapLimit.filter(_ > 0).map(n => math.min(configured, math.max(1L, n / 4)))
+          .getOrElse(configured)
+      }
+      val scanLimit = if (conf.enableMultiThreadReadMemoryLimit &&
+          conf.multiThreadReadMemoryLimit > 0) {
+        conf.multiThreadReadMemoryLimit
+      } else {
+        Long.MaxValue
+      }
+      readInstance = new UnifiedHostPrefetchController(math.min(readLimit, scanLimit))
     }
   }
 
@@ -116,7 +126,7 @@ object TrafficController {
     writeInstance
   }
 
-  def getReadInstance: TrafficController = synchronized {
+  private[rapids] def getReadInstance: UnifiedHostPrefetchController = synchronized {
     readInstance
   }
 

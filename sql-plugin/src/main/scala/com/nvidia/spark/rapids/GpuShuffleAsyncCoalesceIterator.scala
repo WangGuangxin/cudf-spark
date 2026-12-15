@@ -16,23 +16,24 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{Callable, Future, TimeUnit}
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
-import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import scala.collection.mutable
+
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource, withResourceIfAllowed}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
-import com.nvidia.spark.rapids.io.async.{ThrottlingExecutor, TrafficController}
+import com.nvidia.spark.rapids.io.async.{TrafficController, UnifiedHostPrefetchController}
+import com.nvidia.spark.rapids.jni.RmmSpark
 
 import org.apache.spark.TaskContext
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-
 /**
- * Similar as GpuShuffleCoalesceIterator, but pulling in host batches asynchronously, to
- * overlap the host batch reading and the downstream GPU operations.
- *
- * @note this iterator is not thread safe.
+ * Only the producer touches the serialized shuffle stream. The task owns GPU
+ * conversion, including acquiring the semaphore for row-count-only batches.
  */
 class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     dataTypes: Array[DataType],
@@ -42,92 +43,182 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     asyncReadTimeMetric: GpuMetric = NoopMetric,
     opTimeMetric: GpuMetric = NoopMetric,
     readThrottlingMetric: GpuMetric = NoopMetric,
-) extends Iterator[ColumnarBatch] {
+    controller: UnifiedHostPrefetchController = TrafficController.getReadInstance
+) extends Iterator[ColumnarBatch] with AutoCloseable {
+  private val context = TaskContext.get()
+  private val taskId = Option(context).map(_.taskAttemptId()).getOrElse(-1L)
+  private val throttleTime = new AtomicLong()
+  // Only touched by the producer, including during shutdown.
+  private var lookaheadCharge: Option[AutoCloseable] = None
+  private val capacity = 2
+  private val queue = mutable.Queue.empty[Entry]
+  private var started = false
+  private var finished = false
+  private var failure: Throwable = _
+  @volatile private var closed = false
+  @volatile private var demanded = false
 
-  // Don't install the callback if in a unit test
-  Option(TaskContext.get()).foreach { tc =>
-    onTaskCompletion(tc)(close())
+  private class Entry(val result: CoalescedHostResult, lease: AutoCloseable)
+      extends AutoCloseable {
+    override def close(): Unit = withResource(lease)(_ => result.safeClose())
   }
 
-  val executor =
-    new ThrottlingExecutor(
-      TrampolineUtil.newDaemonCachedThreadPool(
-        "async shuffle read thread for " + Thread.currentThread().getName, 1, 1),
-      TrafficController.getReadInstance,
-      stat => {
-        readThrottlingMetric.add(stat.accumulatedThrottleTimeNs)
-      }
-    )
-
-  def close(): Unit = {
-    executor.shutdownNow(10, TimeUnit.SECONDS)
+  private val producer = new Thread(s"async shuffle read for task $taskId") {
+    override def run(): Unit = produce()
   }
+  producer.setDaemon(true)
+  Option(context).foreach(tc => onTaskCompletion(tc)(close()))
 
-  private lazy val readCallable = new Callable[CoalescedHostResult]() {
-    // The actual async read, including the host batches read and concatenation in
-    // "HostCoalesceIteratorBase.next()".
-    override def call(): CoalescedHostResult = {
-      NvtxRegistry.ASYNC_SHUFFLE_READ {
-        iter.next()
+  private def readNext(): Boolean = {
+    val start = System.nanoTime()
+    // Budget both the input tables and the concat destination until ready.
+    val estimate = math.min(targetBatchSize, Long.MaxValue / 2) * 2
+    val lease = controller.reserve(taskId, estimate, () => demanded).get
+    throttleTime.addAndGet(System.nanoTime() - start)
+    closeOnExcept(lease) { _ =>
+      lookaheadCharge.foreach(_.safeClose())
+      lookaheadCharge = None
+      if (context != null) RmmSpark.poolThreadWorkingOnTask(taskId)
+      try {
+        if (closed || !iter.hasNext) {
+          lease.safeClose()
+          false
+        } else {
+          val result = NvtxRegistry.ASYNC_SHUFFLE_READ(iter.next())
+          val entry = new Entry(result, lease)
+          val host: Option[HostCoalesceIteratorBase[_]] = iter match {
+            case h: HostCoalesceIteratorBase[_] => Some(h)
+            case _ => None
+          }
+          val published = closeOnExcept(entry) { _ =>
+            val lookahead = host.flatMap(_.lookahead)
+            val buffers = lookahead.toList ++ result.prefetchBuffers
+            if (buffers.nonEmpty) {
+              lease.readyBuffers(buffers)
+              lookaheadCharge = lookahead.map(b => lease.detachLookahead(b.residentBytes))
+            } else {
+              lease.ready(result.getDataSize)
+            }
+            synchronized {
+              if (!closed) {
+                queue.enqueue(entry)
+                demanded = false
+                notifyAll()
+              }
+              !closed
+            }
+          }
+          if (!published) entry.safeClose()
+          // Don't compete for a second batch's quota just to discover EOF.
+          published && !host.exists(_.exhausted)
+        }
+      } finally {
+        if (context != null) RmmSpark.poolThreadFinishedForTask(taskId)
       }
     }
   }
 
-  private var readFutureOpt: Option[Future[CoalescedHostResult]] = None
+  private def produce(): Unit = {
+    try {
+      withResourceIfAllowed(iter) { _ =>
+        var more = true
+        while (more && !closed) {
+          synchronized {
+            while (!closed && queue.size == capacity) wait()
+          }
+          more = !closed && readNext()
+        }
+      }
+    } catch {
+      case t: Throwable => synchronized {
+        if (!closed) failure = t
+      }
+    } finally {
+      lookaheadCharge.foreach(_.safeClose())
+      synchronized {
+        finished = true
+        notifyAll()
+      }
+    }
+  }
+
+  private def awaitResult(): Unit = {
+    def waiting: Boolean = queue.isEmpty && !finished && !closed
+    val slow = synchronized {
+      if (!started && !closed) {
+        started = true
+        producer.start()
+      }
+      if (waiting) {
+        demanded = true
+        controller.wakeReaders()
+        wait(GpuSemaphore.IO_GRACE_MS)
+      }
+      waiting
+    }
+    if (slow) {
+      // Never wait for a GPU slot while holding the producer's queue monitor.
+      GpuSemaphore.yieldKeepingMemory(context) {
+        def await(): Unit = synchronized {
+          while (waiting) {
+            if (context != null && context.isInterrupted()) {
+              throw new InterruptedException(s"Shuffle read cancelled for task $taskId")
+            }
+            wait(100L)
+          }
+        }
+        if (context == null) await() else TaskRegistryTracker.withRmmPoolWait(await())
+      }
+    }
+    readThrottlingMetric += throttleTime.getAndSet(0L)
+  }
 
   override def hasNext: Boolean = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
-    readFutureOpt.isDefined || {
-      // No async read is running when it comes here, so no need synchronization
-      // when accessing the input iterator. "iter.hasNext" should be lightweight
-      // enough, since it just read in a header which is very small.
-      iter.hasNext
+    awaitResult()
+    synchronized {
+      if (queue.isEmpty && failure != null) throw failure
+      queue.nonEmpty
     }
   }
 
   override def next(): ColumnarBatch = {
-    if (!hasNext) {
-      throw new NoSuchElementException("No more batches")
+    if (!hasNext) throw new NoSuchElementException("No more batches")
+    val entry = synchronized {
+      val head = queue.dequeue()
+      notifyAll()
+      head
     }
-    NvtxRegistry.ASYNC_SHUFFLE_READ {
-      val hostConcatedRet = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
-        readFutureOpt.map { readFuture =>
-          // An async read is running, waiting for the result
-          readFuture.get()
-        }.getOrElse { // The first batch, just read it directly
-          iter.next()
-        }
-      }
-      val gpuCB = withResource(hostConcatedRet) { _ =>
-        // We acquire the GPU regardless of whether the concatenated batch is an empty batch
-        // or not, because the downstream tasks expect the `GpuShuffleCoalesceIterator`
-        // to acquire the semaphore and may generate GPU data from batches that are empty.
-        GpuSemaphore.acquireIfNecessary(TaskContext.get())
-        opTimeMetric.ns(hostConcatedRet.toGpuBatch(dataTypes))
-      }
-      closeOnExcept(gpuCB) { _ =>
-        val hasNextCB = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric)(iter.hasNext)
-        opTimeMetric.ns {
-          // No need synchronization here since the async read is already done.
-          if (hasNextCB) {
-            // Prefetch and concatenate the next one asynchronously.
-            readFutureOpt = Some(executor.submit(
-              readCallable,
-              // This is just a estimation, may overestimate.
-              // Why not targetBatchSize * 2 (1 targetBatchSize for prefetch and 1 targetBatchSize
-              // for concatenate) ? Because this executor actually only accounts for
-              // concatenate step, the overhead of prefetch itself will be accounted by
-              // HostCoalesceIteratorBase.executor
-              targetBatchSize
-            ))
-          } else {
-            readFutureOpt = None
-          }
-          outputBatchesMetric += 1
-          outputRowsMetric += gpuCB.numRows()
-          gpuCB
-        }
+    withResource(entry) { batch =>
+      GpuSemaphore.acquireIfNecessary(context)
+      closeOnExcept(opTimeMetric.ns(batch.result.toGpuBatch(dataTypes))) { gpuCB =>
+        outputBatchesMetric += 1
+        outputRowsMetric += gpuCB.numRows()
+        gpuCB
       }
     }
   }
 
+  override def close(): Unit = {
+    val cleanup = synchronized {
+      if (closed) {
+        None
+      } else {
+        closed = true
+        producer.interrupt()
+        notifyAll()
+        Some(queue.dequeueAll(_ => true))
+      }
+    }
+    cleanup.foreach { remaining =>
+      try {
+        remaining.safeClose()
+      } finally {
+        if (started) {
+          producer.join(TimeUnit.SECONDS.toMillis(10))
+        } else {
+          withResourceIfAllowed(iter)(_ => ())
+        }
+      }
+    }
+  }
 }

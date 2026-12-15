@@ -486,9 +486,8 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
     .createWithDefault(false)
 
   val SHUFFLE_ASYNC_READ_ENABLED = conf("spark.cudf.sql.asyncRead.shuffle.enabled")
-    .doc("Enable or disable the asynchronous read for Shuffle. If you turn this on you should " +
-      "also consider increasing spark.cudf.sql.asyncRead.maxInFlightHostMemoryBytes so that " +
-      "async threads won't be blocked by the memory limit. If By default this in off now.")
+    .doc("Prefetch serialized shuffle batches asynchronously and share the executor read " +
+      "budget with multi-threaded file readers. Incompatible with GPU Kudo read mode.")
     .internal()
     .startupOnly()
     .booleanConf
@@ -1011,24 +1010,11 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
 
   val ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES =
     conf("spark.cudf.sql.asyncRead.maxInFlightHostMemoryBytes")
-      .doc("Maximum number of host memory bytes per executor that can be in-flight for async " +
-        "read. Tasks may be blocked if the total host memory bytes in-flight " +
-        "exceeds this value. Today this config only covers shuffle read, but in future" +
-        "it may cover other reads like file read as well. If set to <= 0 it means unlimited " +
-        "memory")
+      .doc("Executor budget for asynchronous shuffle and memory-bounded file reads, including " +
+        "queued results. Defaults to 4 GiB, capped at a quarter of the configured off-heap " +
+        "limit. A positive file read limit also caps the shared pool. Non-positive values " +
+        "disable the async read cap. A demanded read can exceed the budget for progress.")
       .internal()
       .bytesConf(ByteUnit.BYTE)
-      // Why by default set to unlimited? The reasons are:
-      // 1. For async shuffle read (done) or async file read (already there but need to integrate
-      // into this unified throttling), the host memory usage is bounded: N * batchSize * 2, where N
-      // is the number of total task number in executor, and "*2" is for prefetch + concatenation.
-      // 2. Even without asyncRead, today each task is already allowed to use host memory to prepare
-      // its data in CPU before it acquires GPU semaphore. Take shuffle read for example
-      // the host memory usage is already high, actually async shuffle read is adding just a
-      // little more memory pressure (concurrentGpuTasks * batchSize * 2), note concurrentGpuTasks
-      // is typically much smaller than N.
-      // 3. The read in data will be spillable, so it won't have deadly consequences.
-      // 4. We have not yet implemented unified thread priority, so there's deadlock risks if this
-      // value is improperly set.
-      .createWithDefault(-1)
+      .createWithDefault(4L * 1024 * 1024 * 1024)
 }

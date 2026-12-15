@@ -27,6 +27,7 @@ import ai.rapids.cudf.{NvtxColor, NvtxUniqueRange}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.jni.{RmmSpark, TaskPriority}
 import com.nvidia.spark.rapids.metrics.GpuBubbleTimerManager
+import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -272,6 +273,31 @@ object GpuSemaphore {
     }
   }
 
+  private[rapids] val IO_GRACE_MS = 5L
+
+  // Never initialize the GPU from a prefetch or spill thread.
+  private[rapids] def prefetchDepth(taskId: Long): Int =
+    Option(instance).map(_.prefetchDepth(taskId)).getOrElse(0)
+
+  private[rapids] def deviceSpilled(): Unit =
+    Option(instance).foreach(_.semaphore.deviceSpilled())
+
+  private[rapids] def retainedPermits(bytes: Long): Long =
+    if (bytes <= 0) 0L else 1L + (bytes - 1L) / PERMIT_MEMORY_SIZE
+
+  /** Only the thread that parked the task needs to restore ownership after the wait. */
+  private[rapids] def yieldKeepingMemory[T](context: TaskContext)(waitForIO: => T): T = {
+    val owner = instance
+    val parked = context != null && owner != null && owner.park(context.taskAttemptId())
+    val result = waitForIO
+    // On failure the task completion listener releases the reservation. Do not
+    // mask cancellation by blocking to reacquire the GPU while unwinding.
+    if (parked) {
+      owner.acquireIfNecessary(context)
+    }
+    result
+  }
+
   // For now we are going to have one permit for each 32 MiB of GPU memory.
   private val PERMIT_MEMORY_SIZE: Long = 32L * 1024 * 1024
 
@@ -333,12 +359,12 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
    * should be very few in here at a time.
    */
   private val activeThreads = new util.LinkedHashSet[Thread]()
-  private var permitsUsed: Long = 0;
+  private var permitsUsed: Long = 0
   private lazy val trackSemaphore = RapidsConf.TRACE_TASK_GPU_OWNERSHIP.get(SQLConf.get)
   /**
    * If this task holds the GPU semaphore or not.
    */
-  private var hasSemaphore = false
+  @volatile private var hasSemaphore = false
   @volatile private var lastAcquired: Long = 0L
   @volatile private var lastReleased: Long = 0L
 
@@ -350,9 +376,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
    * Does this task have the GPU semaphore or not. Be careful because it can change at
    * any point in time. So only use it for logging.
    */
-  def isHoldingSemaphore: Boolean = synchronized {
-    hasSemaphore
-  }
+  def isHoldingSemaphore: Boolean = hasSemaphore
 
   /**
    * Get the last time this task acquired & released the semaphore for the recording of
@@ -447,7 +471,9 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
           synchronized {
             // a thread is exiting because of an exception, so we want to reset things,
             // and possibly elect another thread to wait on the semaphore.
-            blockedThreads.remove(t)
+            if (blockedThreads.remove(t)) {
+              bubbleTimerMgr.removeWaiter()
+            }
             activeThreads.remove(t)
             if (!hasSemaphore && shouldBlockOnSemaphore) {
               // wake up the other threads so a new thread tries to get the semaphore
@@ -469,23 +495,47 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
       if (blockedThreads.size() == 0) {
         // No other threads for this task are waiting, so we might be able to grab this directly
         val numPermits = GpuSemaphore.memToPermitsWithMax(memoryEstimator.estimate())
-        val ret = semaphore.tryAcquire(numPermits,
+        val ret = semaphore.tryAcquirePermits(numPermits,
           TaskPriority.getTaskPriority(taskAttemptId),
           () => lastAcquired > 0,
           taskAttemptId)
-        if (ret) {
+        ret.foreach { used =>
           hasSemaphore = true
           lastAcquired = System.nanoTime()
           activeThreads.add(t)
-          permitsUsed = numPermits
+          permitsUsed = used
           // no need to notify because there are no other threads and we are holding the lock
           // to ensure that.
         }
-        ret
+        ret.isDefined
       } else {
         false
       }
     }
+  }
+
+  def park(semaphore: GpuBackingSemaphore): Boolean = synchronized {
+    val thread = Thread.currentThread()
+    // A Python writer or another task thread may still need the compute slot.
+    if (hasSemaphore && activeThreads.size() == 1 && activeThreads.contains(thread) &&
+        blockedThreads.isEmpty && SpillFramework.storesInternal != null) {
+      val store = SpillFramework.stores.deviceStore
+      semaphore.park(taskAttemptId, permitsUsed, () =>
+        GpuSemaphore.retainedPermits(store.residentBytes(taskAttemptId)))
+      activeThreads.remove(thread)
+      finishHolding()
+      true
+    } else {
+      false
+    }
+  }
+
+  private def finishHolding(): Unit = {
+    hasSemaphore = false
+    lastReleased = System.nanoTime()
+    GpuTaskMetrics.get.addSemaphoreHoldingTime(lastReleased - lastAcquired)
+    nvtxRange.foreach(_.close())
+    nvtxRange = None
   }
 
   def releaseSemaphore(semaphore: GpuBackingSemaphore): Unit = synchronized {
@@ -493,11 +543,9 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
     activeThreads.remove(t)
     if (hasSemaphore) {
       semaphore.release(permitsUsed)
-      hasSemaphore = false
-      lastReleased = System.nanoTime()
-      GpuTaskMetrics.get.addSemaphoreHoldingTime(lastReleased - lastAcquired)
-      nvtxRange.foreach(_.close())
-      nvtxRange = None
+      finishHolding()
+    } else {
+      semaphore.releaseParked(taskAttemptId)
     }
     // It should be impossible for the current thread to be blocked when releasing the semaphore
     // because no blocked thread should ever leave `blockUntilReady`, which is where we put it in
@@ -518,6 +566,20 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
   // This map keeps track of all tasks that are both active on the GPU and blocked waiting
   // on the GPU.
   private val tasks = new ConcurrentHashMap[Long, SemaphoreTaskInfo]
+
+  private def prefetchDepth(taskId: Long): Int = {
+    val info = tasks.get(taskId)
+    if (info != null && info.isHoldingSemaphore) {
+      2
+    } else if (semaphore.onDeck(taskId, limit = 2)) {
+      1
+    } else {
+      0
+    }
+  }
+
+  private def park(taskId: Long): Boolean =
+    Option(tasks.get(taskId)).exists(_.park(semaphore))
 
   private val stageEstimators = {
     val lru = new util.LinkedHashMap[Int, GpuStageMemoryEstimator]() {

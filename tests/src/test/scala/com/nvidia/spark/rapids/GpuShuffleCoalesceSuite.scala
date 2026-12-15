@@ -160,6 +160,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
       GpuMetric.NUM_OUTPUT_ROWS -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.OP_TIME_LEGACY -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.READ_THROTTLING_TIME -> com.nvidia.spark.rapids.NoopMetric,
+      GpuMetric.ASYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.SYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric
     )
   }
@@ -191,9 +192,14 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
   private def runKudoShuffleTest(
       targetBatchSize: Long,
       minSplitSize: Option[Long] = None,
-      forceSplitRetry: Boolean = false): Unit = {
+      forceSplitRetry: Boolean = false,
+      asyncHostRead: Boolean = false): Unit = {
     TrampolineUtil.cleanupAnyExistingSession()
     val conf = createSparkConf()
+    if (asyncHostRead) {
+      // Force the serialized result through disk before GPU materialization.
+      conf.set(RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key, "1")
+    }
     TestUtils.withGpuSparkSession(conf) { _ =>
       GpuShuffleEnv.init(new RapidsConf(conf))
       val partitionIndices = Array(0, 2, 2)
@@ -212,11 +218,28 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
 
           // Simulate the full shuffle round-trip: serialize to stream, then deserialize back
           val serializedData = serializeBatchesToStream(serializedPartitions, dataTypes)
-          val kudoBatchesIter = deserializeStreamToIterator(serializedData, dataTypes)
+          val input = deserializeStreamToIterator(serializedData, dataTypes)
+          val kudoBatchesIter = new Iterator[ColumnarBatch] {
+            private var eof = false
+
+            override def hasNext: Boolean = {
+              // A producer that observed EOF while filling the last batch must not
+              // reserve another batch and probe the stream again.
+              if (asyncHostRead) assert(!eof)
+              eof = !input.hasNext
+              !eof
+            }
+
+            override def next(): ColumnarBatch = input.next()
+          }
 
           // Set up metrics and read options
           val metricsMap = createMetricsMap()
-          val readOption = createReadOption()
+          val readOption = if (asyncHostRead) {
+            createReadOption().copy(kudoMode = RapidsConf.ShuffleKudoMode.CPU, useAsync = true)
+          } else {
+            createReadOption()
+          }
 
           // Get the coalescing iterator
           val coalesceIter = minSplitSize match {
@@ -255,6 +278,14 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
   test("GPU kudo partitioning with deserialization") {
     // Use a small target size to prevent coalescing from combining partitions
     runKudoShuffleTest(targetBatchSize = 1000)
+  }
+
+  test("async kudo host merge round trips a prefetched batch through disk") {
+    runKudoShuffleTest(targetBatchSize = 1000, asyncHostRead = true)
+  }
+
+  test("async kudo handles multiple batches from one stream with an oversized table") {
+    runKudoShuffleTest(targetBatchSize = 1, asyncHostRead = true)
   }
 
   test("GPU kudo partitioning with deserialization and split retry") {

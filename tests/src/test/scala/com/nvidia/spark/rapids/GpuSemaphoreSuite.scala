@@ -18,7 +18,10 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
 
+import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.io.async.UnifiedHostPrefetchController
+import com.nvidia.spark.rapids.spill.{SpillableDeviceBufferHandle, SpillFramework}
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
@@ -113,6 +116,53 @@ class GpuSemaphoreSuite extends AnyFunSuite
       assertAcquired(GpuSemaphore.tryAcquire(context))
     } finally {
       GpuSemaphore.releaseIfNecessary(context)
+    }
+  }
+
+  test("a delayed shuffle yields the compute slot and tracks the retained device buffer") {
+    GpuDeviceManager.setRmmTaskInitEnabled(false)
+    val first = new MockTaskContext(1L, 0)
+    val other = mockContext(2L)
+    SpillFramework.initialize(new RapidsConf(new org.apache.spark.SparkConf))
+    try {
+      GpuSemaphore.acquireIfNecessary(first)
+      assertNotAcquired(1, GpuSemaphore.tryAcquire(other))
+      TestUtils.withTaskContext(first) {
+        val store = SpillFramework.stores.deviceStore
+        val bytes = 256L
+        withResource(SpillableDeviceBufferHandle(DeviceMemoryBuffer.allocate(bytes))) { _ =>
+          val controller = new UnifiedHostPrefetchController(1024)
+          val input = Iterator.fill(1) {
+            // The producer will not deliver its batch until the consumer parks.
+            val deadline = System.nanoTime() + 5000000000L
+            while (GpuSemaphore.prefetchDepth(1L) == 2 && System.nanoTime() < deadline) {
+              Thread.sleep(1)
+            }
+            assert(GpuSemaphore.prefetchDepth(1L) == 0)
+            assert(store.residentBytes(1L) == bytes)
+            assertNotAcquired(0, GpuSemaphore.tryAcquire(other))
+            assert(store.spill(bytes) == bytes)
+            assert(store.residentBytes(1L) == 0L)
+            try {
+              assertAcquired(GpuSemaphore.tryAcquire(other))
+            } finally {
+              GpuSemaphore.releaseIfNecessary(other)
+            }
+            RowCountOnlyMergeResult(7)
+          }
+          withResource(new GpuShuffleAsyncCoalesceIterator(input, Array.empty, 10L,
+              controller = controller)) { iter =>
+            assert(iter.hasNext)
+            assert(GpuSemaphore.prefetchDepth(1L) == 2)
+            withResource(iter.next())(batch => assert(batch.numRows() == 7))
+          }
+          assert(controller.reservedBytes == 0L)
+        }
+      }
+    } finally {
+      GpuSemaphore.releaseIfNecessary(first)
+      GpuSemaphore.releaseIfNecessary(other)
+      SpillFramework.shutdown()
     }
   }
 

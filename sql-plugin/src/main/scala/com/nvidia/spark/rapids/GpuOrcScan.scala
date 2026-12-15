@@ -2433,7 +2433,7 @@ class MultiFileCloudOrcPartitionReader(
       taskContext: TaskContext,
       partFile: PartitionedFile,
       conf: Configuration,
-      filters: Array[Filter]) extends UnboundedAsyncRunner[HostMemoryBuffersWithMetaDataBase]  {
+      filters: Array[Filter]) extends FileReadRunner(taskContext, partFile.length) {
 
     private var blockChunkIter: BufferedIterator[OrcOutputStripe] = null
 
@@ -2589,6 +2589,7 @@ class MultiFileCloudOrcPartitionReader(
       Iterator[ColumnarBatch] = {
     fileBufsAndMeta match {
       case meta: HostMemoryEmptyMetaData =>
+        meta.releaseResource()
         // Not reading any data, but add in partition data if needed
         val rows = meta.numRows.toInt
         val batch = if (rows == 0) {
@@ -2621,7 +2622,9 @@ class MultiFileCloudOrcPartitionReader(
         if (memBuffersAndSize.length > 1) {
           val updatedBuffers = memBuffersAndSize.drop(1)
           currentFileHostBuffers = Some(buffer.copy(memBuffersAndSizes = updatedBuffers))
+          buffer.combineReleaseCallbacks(currentFileHostBuffers.get)
         } else {
+          buffer.releaseResource()
           currentFileHostBuffers = None
         }
         batchIter
@@ -2682,6 +2685,7 @@ class MultiFileCloudOrcPartitionReader(
     if (combinedMeta.combinedEmptyMeta.isDefined) {
       val ret = combinedMeta.combinedEmptyMeta.get
       logDebug(s"Got an empty buffer after combination, number rows ${ret.numRows}")
+      combinedMeta.toCombine.foreach(_.combineReleaseCallbacks(ret))
       ret
     } else { // There is at least one nonempty buffer
       // ignore the empty buffers
@@ -2773,6 +2777,8 @@ class MultiFileCloudOrcPartitionReader(
           val filterTime = combinedMeta.toCombine.map(_.getFilterTime).sum
           val bufferTime = combinedMeta.toCombine.map(_.getBufferTime).sum
           newHmbWithMeta.setExecutionTime(filterTime, bufferTime)
+          newHmbWithMeta.setScheduleTime(combinedMeta.toCombine.map(_.getScheduleTime).sum)
+          combinedMeta.toCombine.foreach(_.combineReleaseCallbacks(newHmbWithMeta))
           newHmbWithMeta
         }
       }

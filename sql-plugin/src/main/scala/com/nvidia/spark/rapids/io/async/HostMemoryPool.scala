@@ -16,162 +16,67 @@
 
 package com.nvidia.spark.rapids.io.async
 
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 
-import scala.collection.mutable
+import com.nvidia.spark.rapids.FileReadRunner
 
-import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.execution.TrampolineUtil.bytesToString
 
-/**
- * HostMemoryPool enforces a maximum limit on total host memory bytes that can be held
- * by in-flight tasks simultaneously. It provides blocking resource acquisition with
- * configurable timeout and supports both individual and grouped task allocation patterns.
- *
- * The implementation uses condition variables to efficiently block and wake up waiting
- * tasks when resources become available through task completion and resource release.
- */
-class HostMemoryPool(val maxHostMemoryBytes: Long) extends ResourcePool with Logging {
+/** Adapter for scan runners. The controller is shared even across stage-local thread pools. */
+class HostMemoryPool private[rapids] (controller: UnifiedHostPrefetchController)
+    extends ResourcePool {
+  def this(maxHostMemoryBytes: Long) = this(new UnifiedHostPrefetchController(maxHostMemoryBytes))
 
-  private val lock = new ReentrantLock()
+  def maxHostMemoryBytes: Long = controller.capacity
+  private val reservations = new ConcurrentHashMap[AsyncRunner[_], controller.Reservation]()
 
-  private val condition = lock.newCondition()
+  private[async] def wakeReaders(): Unit = controller.wakeReaders()
 
-  // Tracking running AsyncRunners which actually acquires host memory, which is mainly for deadlock
-  // prevention for now.
-  private val numRunnerInFlight: AtomicLong = new AtomicLong(0L)
+  override def acquireResource[T](runner: AsyncRunner[T], timeoutMs: Long): AcquireStatus =
+    acquireRunner(runner, timeoutMs, () => true)
 
-  // It is safe to use thread-nonsafe variables because below states are only accessed within
-  // the lock guarded critical section.
-  private var remaining: Long = maxHostMemoryBytes
-
-  // Only counts for the AsyncRunners which actually acquired host memory.
-  private var numRunnerInPool: Long = 0L
-
-  private val tasksInPool = mutable.HashMap[Long, Long]()
-
-  override def acquireResource[T](runner: AsyncRunner[T], timeoutMs: Long): AcquireStatus = {
-    // step 1: extract the resource requirements and runner info
-    val memoryRequire: Long = extractResource(runner).hostMemoryBytes
-
-    // step 2: try to acquire the resource with blocking and timeout
-    // 2.1 If no resource needed, acquire immediately
-    if (memoryRequire == 0L) {
-      AcquireSuccessful(elapsedTime = 0L)
+  private[async] def acquireRunner[T](runner: AsyncRunner[T], timeoutMs: Long,
+      demand: () => Boolean): AcquireStatus = {
+    val bytes = runner.resource match {
+      case r: HostResource => r.hostMemoryBytes
+      case r => throw new InvalidResourceRequest(
+        s"Task ${runner.getClass.getName} does not require HostResource, but got $r")
     }
-    // 2.2 The main path for acquiring resource with blocking and timeout
-    else {
-      var isDone = false
-      var isTimeout = false
-      val timeoutNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-      var waitTimeNs = timeoutNs
-      // Enter into the critical section which is guarded by the lock from concurrent access
-      lock.lockInterruptibly()
+    if (bytes == 0L) {
+      AcquireSuccessful(0L)
+    } else {
+      val id = runner.sparkTaskContext.map(_.taskAttemptId()).getOrElse(-1L)
       try {
-        // [Deadlock Prevention]
-        // Due to the decay release, the virtual memory limit may interact with other dependency
-        // mechanisms, such as in a local join. In this scenario, both sides of the join may
-        // perform multithreaded scans limited by the HostMemoryPool. The join operator requires
-        // outputs from both sides, but one side may occupy all the memory budget, leaving the
-        // other side blocked and waiting for memory to be released.
-        //
-        // [Solution]
-        // If there is no runner in flight, run the request runner immediately regardless of
-        // the current available resource.
-        do {
-          if (remaining >= memoryRequire || numRunnerInFlight.get() == 0L) {
-            remaining -= memoryRequire
-            isDone = true
-            numRunnerInFlight.incrementAndGet()
-            runner.addPostHook(() => runnerCompleted())
-          } else if (waitTimeNs > 0) {
-            waitTimeNs = condition.awaitNanos(waitTimeNs)
-          } else {
-            isTimeout = true
-            logWarning(s"Failed to acquire ${bytesToString(memoryRequire)}, remaining=" +
-                s"${bytesToString(remaining)}, AsyncRunners=$numRunnerInPool, " +
-                s"SparkTasks=${tasksInPool.size}")
-          }
-        } while (!isDone && !isTimeout)
-        if (!isDone) {
-          AcquireFailed
-        } else {
-          // Update nonAtomic states if the resource is acquired successfully
-          numRunnerInPool += 1L
-          runner.sparkTaskContext.foreach { ctx =>
-            val tid = ctx.taskAttemptId()
-            val numRunner = tasksInPool.getOrElse(tid, 0L)
-            tasksInPool.put(tid, numRunner + 1L)
-          }
-          // Callback to the runner for post-acquire actions, should keep thread-safe
-          runner.onAcquire()
-          // Log a warning when the resource is over-committed
-          if (remaining < 0) {
-            logWarning(
-              s"Over-committed HostMemoryPool: exceeded_amount=${bytesToString(-remaining)}, " +
-                  s"AsyncRunners=$numRunnerInPool, SparkTasks=${tasksInPool.size}")
-          }
-          AcquireSuccessful(elapsedTime = timeoutNs - waitTimeNs)
+        controller.reserve(id, bytes, demand, TimeUnit.MILLISECONDS.toNanos(timeoutMs)) match {
+          case Some(reservation) =>
+            try {
+              runner.onAcquire()
+              reservations.put(runner, reservation)
+              runner match {
+                case file: FileReadRunner =>
+                  file.onReady = data => reservation.readyBuffers(data.prefetchBuffers)
+                case _ => runner.addPostHook(() => reservation.ready())
+              }
+              AcquireSuccessful(reservation.waitNs)
+            } catch {
+              case t: Throwable =>
+                reservations.remove(runner)
+                reservation.close()
+                throw t
+            }
+          case None => AcquireFailed
         }
       } catch {
-        case ex: Throwable => AcquireExcepted(ex)
-      } finally {
-        lock.unlock()
+        case t: Throwable => AcquireExcepted(t)
       }
-    }
-  }
-
-  private def runnerCompleted(): Unit = {
-    lock.lock()
-    try {
-      // Completed results may retain the budget, so resource release cannot wake these waiters.
-      if (numRunnerInFlight.decrementAndGet() == 0L) {
-        condition.signalAll()
-      }
-    } finally {
-      lock.unlock()
     }
   }
 
   override def releaseResource[T](runner: AsyncRunner[T]): Unit = {
-    val toRelease = extractResource(runner).hostMemoryBytes
-    if (toRelease > 0) {
-      // Enter into the critical section if there is actual resource to release for.
-      lock.lock()
-      // Update nonAtomic states
-      numRunnerInPool -= 1L
-      remaining += toRelease // release the memory back to the pool
-      runner.sparkTaskContext.foreach { ctx =>
-        val tid = ctx.taskAttemptId()
-        val runnersForTask = tasksInPool.getOrElse(tid, 0L)
-        // It is possible runnersForTask == 0, if some runners were cancelled from caller side
-        if (runnersForTask <= 1L) {
-          tasksInPool -= tid
-          logDebug(s"[LOG POINT] remaining=${bytesToString(remaining)}, " +
-              s"AsyncRunners=$numRunnerInPool, SparkTasks=${tasksInPool.size})")
-        } else {
-          tasksInPool.put(tid, runnersForTask - 1L)
-        }
-      }
-      // Waking up waiters
-      condition.signalAll()
-      lock.unlock()
-    }
-    // Callback to the runner for post-release actions, should keep thread-safe
+    Option(reservations.remove(runner)).foreach(_.close())
     runner.onRelease()
   }
 
-  override def toString: String = {
+  override def toString: String =
     s"HostMemoryPool(maxHostMemoryBytes=${bytesToString(maxHostMemoryBytes)})"
-  }
-
-  private def extractResource(task: AsyncRunner[_]): HostResource = {
-    task.resource match {
-      case r: HostResource => r
-      case r => throw new InvalidResourceRequest(
-        s"Task ${task.getClass.getName} does not require HostResource, but got $r")
-    }
-  }
 }
