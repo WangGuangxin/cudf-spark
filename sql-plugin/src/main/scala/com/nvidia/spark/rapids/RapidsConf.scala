@@ -593,6 +593,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val maxConcurrentGpuTasks: Integer = get(MAX_CONCURRENT_GPU_TASKS)
 
+  lazy val memoryAwareYieldEnabled: Boolean = get(MEMORY_AWARE_YIELD_ENABLED)
+
   lazy val isTestEnabled: Boolean = get(TEST_CONF)
 
   lazy val inputFileNameMaxStringBytes: Long = get(TEST_INPUT_FILE_NAME_MAX_STRING_BYTES)

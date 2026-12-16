@@ -32,6 +32,33 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 class BoundedPrefetchSuite extends AnyFunSuite with Eventually with TimeLimitedTests {
   override val timeLimit: Span = Span(10, Seconds)
 
+  test("shuffle prefetch, bounded file reads and memory-aware yield are independent") {
+    val flags = Seq(false, true)
+    for (shuffle <- flags; scan <- flags; yieldGpu <- flags) {
+      val conf = new RapidsConf(Map(
+        RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "CPU",
+        RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> shuffle.toString,
+        RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_ENABLED.key -> scan.toString,
+        RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_SIZE.key -> "1m",
+        RapidsConf.MEMORY_AWARE_YIELD_ENABLED.key -> yieldGpu.toString))
+      val pool = ThreadPoolConfBuilder(conf).build()
+      assert(pool.isInstanceOf[MemoryBoundedPoolConf] == scan)
+      assert(pool.isInstanceOf[DefaultThreadPoolConf] == !scan)
+      assert(CoalesceReadOption(conf).useAsync == shuffle)
+      assert(conf.memoryAwareYieldEnabled == yieldGpu)
+    }
+  }
+
+  test("GPU Kudo disables async shuffle without enabling bounded scan or yield") {
+    val conf = new RapidsConf(Map(
+      RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key -> "true",
+      RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "GPU",
+      RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> "true"))
+    assert(!CoalesceReadOption(conf).useAsync)
+    assert(ThreadPoolConfBuilder(conf).build().isInstanceOf[DefaultThreadPoolConf])
+    assert(!conf.memoryAwareYieldEnabled)
+  }
+
   test("local shuffle coalescing budgets input and output for each executor core") {
     val mib = 1024L * 1024
     val target = 512 * mib

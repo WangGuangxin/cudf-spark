@@ -486,8 +486,9 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
     .createWithDefault(false)
 
   val SHUFFLE_ASYNC_READ_ENABLED = conf("spark.cudf.sql.asyncRead.shuffle.enabled")
-    .doc("Prefetch serialized shuffle batches asynchronously and share the executor read " +
-      "budget with multi-threaded file readers. Incompatible with GPU Kudo read mode.")
+    .doc("Prefetch serialized shuffle batches asynchronously. Shares the executor read " +
+      "budget with memory-bounded file readers when enabled independently. " +
+      "Incompatible with GPU Kudo read mode.")
     .internal()
     .startupOnly()
     .booleanConf

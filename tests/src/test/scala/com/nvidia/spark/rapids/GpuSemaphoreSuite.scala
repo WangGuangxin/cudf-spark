@@ -16,12 +16,16 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.concurrent.{CompletableFuture, CountDownLatch, LinkedBlockingQueue, TimeUnit}
+
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.io.async.UnifiedHostPrefetchController
+import com.nvidia.spark.rapids.io.async.{AsyncRunner, UnifiedHostPrefetchController}
+import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import com.nvidia.spark.rapids.spill.{SpillableDeviceBufferHandle, SpillFramework}
+import org.apache.hadoop.conf.Configuration
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
@@ -32,8 +36,11 @@ import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -119,7 +126,105 @@ class GpuSemaphoreSuite extends AnyFunSuite
     }
   }
 
+  Seq(false, true).foreach { enabled =>
+    test(s"synchronous shuffle waits respect memory-aware yield enabled=$enabled") {
+      GpuSemaphore.initialize(1, memoryAwareYieldEnabled = enabled)
+      GpuDeviceManager.setRmmTaskInitEnabled(false)
+      val context = new MockTaskContext(1L, 0)
+      SpillFramework.initialize(new RapidsConf(new org.apache.spark.SparkConf))
+      try {
+        GpuSemaphore.acquireIfNecessary(context)
+        TestUtils.withTaskContext(context) {
+          val waitingDepth = if (enabled) 0 else 2
+          val store = SpillFramework.stores.deviceStore
+          withResource(SpillableDeviceBufferHandle(DeviceMemoryBuffer.allocate(256L))) { _ =>
+            assert(store.residentBytes(1L) == (if (enabled) 256L else 0L))
+          }
+          assert(store.residentBytes(1L) == 0L)
+          // Leave both sources empty for the grace period. Check GPU ownership
+          // inside the blocking call, before the task can reacquire its slot.
+          val blocks = new LinkedBlockingQueue[String] {
+            override def take(): String = {
+              assert(GpuSemaphore.prefetchDepth(1L) == waitingDepth)
+              "block"
+            }
+          }
+          val read = new CompletableFuture[String] {
+            override def get(): String = {
+              assert(GpuSemaphore.prefetchDepth(1L) == waitingDepth)
+              "batch"
+            }
+          }
+          assert(GpuSemaphore.takeShuffleResult(blocks) == "block")
+          assert(GpuSemaphore.prefetchDepth(1L) == 2)
+          assert(GpuSemaphore.awaitShuffleRead(read) == "batch")
+          assert(GpuSemaphore.prefetchDepth(1L) == 2)
+        }
+      } finally {
+        GpuSemaphore.releaseIfNecessary(context)
+        SpillFramework.shutdown()
+      }
+    }
+  }
+
+  test("shuffle prefetch and yield preserve the configured file read parallelism") {
+    val conf = new RapidsConf(Map(
+      RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "CPU",
+      RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> "true",
+      RapidsConf.MULTITHREAD_READ_NUM_THREADS.key -> "4",
+      RapidsConf.MEMORY_AWARE_YIELD_ENABLED.key -> "true"))
+    GpuSemaphore.initialize(1, conf.memoryAwareYieldEnabled)
+    GpuDeviceManager.setRmmTaskInitEnabled(false)
+    val context = new MockTaskContext(1L, 0)
+    SpillFramework.initialize(conf)
+    val files = Array.tabulate(4) { i =>
+      PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, s"file:///tmp/$i", 0, 1)
+    }
+    val reading = new CountDownLatch(files.length)
+    try {
+      GpuSemaphore.acquireIfNecessary(context)
+      TestUtils.withTaskContext(context) {
+        val reader = new MultiFileCloudPartitionReaderBase(
+            new Configuration(false), files, ThreadPoolConfBuilder(conf).build(),
+            files.length, Array.empty, Map.empty, 1000, 1L << 20) {
+          override def getBatchRunner(tc: TaskContext, file: PartitionedFile,
+              conf: Configuration, filters: Array[Filter]): AsyncRunner[BufferInfo] =
+            AsyncRunner.newUnboundedTask[BufferInfo](() => {
+              // No file can finish until all four are in flight and the task has parked.
+              val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+              while (GpuSemaphore.prefetchDepth(1L) == 2 && System.nanoTime() < deadline) {
+                Thread.sleep(1)
+              }
+              assert(GpuSemaphore.prefetchDepth(1L) == 0)
+              reading.countDown()
+              assert(reading.await(5, TimeUnit.SECONDS))
+              new HostMemoryBuffersWithMetaDataBase {
+                override val partitionedFile: PartitionedFile = file
+                override val memBuffersAndSizes: Array[SingleHMBAndMeta] = Array.empty
+                override val bytesRead: Long = 0
+              }
+            })
+
+          override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] =
+            throw new IllegalStateException("Empty files should not need decoding")
+
+          override def getFileFormatShortName: String = "test"
+        }
+        withResource(reader) { _ =>
+          assert(!reader.next())
+          assert(reading.getCount == 0)
+          assert(GpuSemaphore.prefetchDepth(1L) == 2)
+        }
+      }
+    } finally {
+      GpuSemaphore.releaseIfNecessary(context)
+      MultiFileReaderThreadPool.shutdown()
+      SpillFramework.shutdown()
+    }
+  }
+
   test("a delayed shuffle yields the compute slot and tracks the retained device buffer") {
+    GpuSemaphore.initialize(1, memoryAwareYieldEnabled = true)
     GpuDeviceManager.setRmmTaskInitEnabled(false)
     val first = new MockTaskContext(1L, 0)
     val other = mockContext(2L)

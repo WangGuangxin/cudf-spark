@@ -515,8 +515,7 @@ object ThreadPoolConfBuilder {
   def apply(conf: RapidsConf): ThreadPoolConfBuilder = {
     new ThreadPoolConfBuilder(
       conf.multiThreadReadNumThreads,
-      conf.enableMultiThreadReadMemoryLimit ||
-        (conf.shuffleAsyncReadEnabled && !conf.shuffleKudoGpuSerializerReadEnabled),
+      conf.enableMultiThreadReadMemoryLimit,
       conf.multiThreadReadMemoryLimit,
       conf.multiThreadReadMemoryAcquireTimeout,
       conf.multiThreadReadStageLevelPool)
@@ -600,7 +599,8 @@ abstract class MultiFileCloudPartitionReaderBase(
     // limit the number we submit at once according to the config if set
     val limit = math.min(maxPendingFiles, inputFiles.length)
     val tc = TaskContext.get
-    if (tc != null && poolConf.isInstanceOf[MemoryBoundedPoolConf]) {
+    if (tc != null && (poolConf.isInstanceOf[MemoryBoundedPoolConf] ||
+        GpuSemaphore.memoryAwareYieldEnabled)) {
       ScalableTaskCompletion.onTaskCompletion(tc)(close())
     }
     if (!keepReadsInOrder) {
@@ -802,28 +802,32 @@ abstract class MultiFileCloudPartitionReaderBase(
       }
 
       val combineMs = math.max(0L, combineConf.combineWaitTime)
-      val future = if (!poolConf.isInstanceOf[MemoryBoundedPoolConf]) {
-        if (waitForFirst || keepReadsInOrder) take() else poll(combineMs)
-      } else if (!waitForFirst && combineMs == 0L) {
-        poll(0L)
-      } else {
-        // A combine wait is also a real consumer request. Without promotion
-        // an idle task would always wait out the full combine timeout.
-        if (!head.isDone) {
-          MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf) match {
-            case pool: ResourceBoundedThreadExecutor => pool.requestRead(head)
-            case _ =>
-          }
+      val bounded = poolConf.isInstanceOf[MemoryBoundedPoolConf]
+      // The ordinary ordered reader waits for its head even when combining files.
+      // Yielding must not change the reader's order, timeout or submission window.
+      val waitForHead = waitForFirst || (!bounded && keepReadsInOrder)
+      val shouldWait = waitForHead || combineMs > 0
+      if (bounded && shouldWait && !head.isDone) {
+        // Promote demanded reads even when GPU yielding is disabled.
+        MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf) match {
+          case pool: ResourceBoundedThreadExecutor => pool.requestRead(head)
+          case _ =>
         }
-        val graceMs = if (waitForFirst) GpuSemaphore.IO_GRACE_MS
+      }
+      val future = if (!shouldWait) {
+        poll(0L)
+      } else if (!bounded && !GpuSemaphore.memoryAwareYieldEnabled) {
+        if (waitForHead) take() else poll(combineMs)
+      } else {
+        val graceMs = if (waitForHead) GpuSemaphore.IO_GRACE_MS
           else math.min(combineMs, GpuSemaphore.IO_GRACE_MS)
         val first = poll(graceMs)
-        if (first != null || (!waitForFirst && combineMs <= graceMs)) {
+        if (first != null || (!waitForHead && combineMs <= graceMs)) {
           first
         } else {
           GpuSemaphore.yieldKeepingMemory(TaskContext.get()) {
             TaskRegistryTracker.withRmmPoolWait {
-              if (waitForFirst) take() else poll(combineMs - graceMs)
+              if (waitForHead) take() else poll(combineMs - graceMs)
             }
           }
         }

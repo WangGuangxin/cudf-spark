@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.util
 import java.util.Map
-import java.util.concurrent.{ConcurrentHashMap, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, Future, LinkedBlockingQueue, TimeoutException, TimeUnit}
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -202,11 +202,15 @@ object GpuSemaphore {
   /**
    * Initializes the GPU task semaphore.
    */
-  def initialize(maxConcurrentGpuTasksLimit: Int): Unit = synchronized {
+  def initialize(maxConcurrentGpuTasksLimit: Int): Unit =
+    initialize(maxConcurrentGpuTasksLimit, memoryAwareYieldEnabled = false)
+
+  private[rapids] def initialize(maxConcurrentGpuTasksLimit: Int,
+      memoryAwareYieldEnabled: Boolean): Unit = synchronized {
     if (instance != null) {
       throw new IllegalStateException("already initialized")
     }
-    instance = new GpuSemaphore(maxConcurrentGpuTasksLimit)
+    instance = new GpuSemaphore(maxConcurrentGpuTasksLimit, memoryAwareYieldEnabled)
   }
 
   /**
@@ -275,6 +279,11 @@ object GpuSemaphore {
 
   private[rapids] val IO_GRACE_MS = 5L
 
+  private[rapids] def memoryAwareYieldEnabled: Boolean = {
+    val owner = instance
+    owner != null && owner.memoryAwareYieldEnabled
+  }
+
   // Never initialize the GPU from a prefetch or spill thread.
   private[rapids] def prefetchDepth(taskId: Long): Int =
     Option(instance).map(_.prefetchDepth(taskId)).getOrElse(0)
@@ -288,7 +297,8 @@ object GpuSemaphore {
   /** Only the thread that parked the task needs to restore ownership after the wait. */
   private[rapids] def yieldKeepingMemory[T](context: TaskContext)(waitForIO: => T): T = {
     val owner = instance
-    val parked = context != null && owner != null && owner.park(context.taskAttemptId())
+    val parked = context != null && owner != null && owner.memoryAwareYieldEnabled &&
+      owner.park(context.taskAttemptId())
     val result = waitForIO
     // On failure the task completion listener releases the reservation. Do not
     // mask cancellation by blocking to reacquire the GPU while unwinding.
@@ -296,6 +306,49 @@ object GpuSemaphore {
       owner.acquireIfNecessary(context)
     }
     result
+  }
+
+  // Synchronous RAPIDS shuffle can stall on a remote block or a decoded batch.
+  // Only the task thread can park. An async producer has no task context and its
+  // consumer already handles the wait at the coalesced-batch queue.
+  def takeShuffleResult[T <: AnyRef](queue: LinkedBlockingQueue[T]): T = {
+    if (!memoryAwareYieldEnabled || TaskContext.get() == null || !queue.isEmpty) {
+      queue.take()
+    } else {
+      val ready = queue.poll(IO_GRACE_MS, TimeUnit.MILLISECONDS)
+      if (ready != null) {
+        ready
+      } else {
+        var result: T = null.asInstanceOf[T]
+        try {
+          yieldKeepingMemory(TaskContext.get()) {
+            result = queue.take()
+          }
+          result
+        } catch {
+          case t: Throwable =>
+            // Both shuffle queues are unbounded and drained by task completion.
+            // Return ownership if GPU reacquisition failed after dequeue.
+            if (result != null) queue.add(result)
+            throw t
+        }
+      }
+    }
+  }
+
+  def awaitShuffleRead[T](read: Future[T]): T = {
+    if (!memoryAwareYieldEnabled || TaskContext.get() == null || read.isDone) {
+      read.get()
+    } else {
+      try {
+        read.get(IO_GRACE_MS, TimeUnit.MILLISECONDS)
+      } catch {
+        case _: TimeoutException =>
+          yieldKeepingMemory(TaskContext.get()) {
+            TaskRegistryTracker.withRmmPoolWait(read.get())
+          }
+      }
+    }
   }
 
   // For now we are going to have one permit for each 32 MiB of GPU memory.
@@ -556,7 +609,8 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
   }
 }
 
-private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Logging {
+private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int,
+    val memoryAwareYieldEnabled: Boolean) extends Logging {
 
   import GpuSemaphore._
 

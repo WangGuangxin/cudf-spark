@@ -386,6 +386,15 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       .integerConf
       .createWithDefault(0)
 
+  val MEMORY_AWARE_YIELD_ENABLED = conf("spark.cudf.sql.memoryAwareYield.enabled")
+    .doc("Allow a task waiting for multi-threaded file input or shuffle input to yield " +
+      "its GPU compute slot while accounting for retained device buffers. This does not " +
+      "enable asynchronous shuffle reads or change the file reader's memory limit.")
+    .internal()
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(false)
+
   val GPU_BATCH_SIZE_BYTES = conf("spark.cudf.sql.batchSizeBytes")
     .doc("Set the target number of bytes for a GPU batch. Splits sizes for input data " +
       "is covered by separate configs.")

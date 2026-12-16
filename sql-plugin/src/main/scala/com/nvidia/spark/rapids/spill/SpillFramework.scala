@@ -2216,7 +2216,7 @@ class SpillableDeviceStore extends SpillableStore[DeviceStoreHandle] {
   }
 
   override def track(handle: DeviceStoreHandle): Unit = synchronized {
-    if (doTrack(handle)) {
+    if (doTrack(handle) && GpuSemaphore.memoryAwareYieldEnabled) {
       handle.taskId.foreach { id =>
         resident.update(id, residentBytes(id) + handle.approxSizeInBytes)
       }
@@ -2224,10 +2224,12 @@ class SpillableDeviceStore extends SpillableStore[DeviceStoreHandle] {
   }
 
   override def remove(handle: DeviceStoreHandle): Unit = synchronized {
-    if (doRemove(handle)) {
+    if (doRemove(handle) && resident.nonEmpty) {
       handle.taskId.foreach { id =>
-        val remaining = residentBytes(id) - handle.approxSizeInBytes
-        if (remaining == 0) resident.remove(id) else resident.update(id, remaining)
+        resident.get(id).foreach { bytes =>
+          val remaining = bytes - handle.approxSizeInBytes
+          if (remaining == 0) resident.remove(id) else resident.update(id, remaining)
+        }
       }
     }
   }
@@ -2267,7 +2269,7 @@ class SpillableDeviceStore extends SpillableStore[DeviceStoreHandle] {
       }
     }
     // Never take the semaphore lock while holding a store or handle monitor.
-    GpuSemaphore.deviceSpilled()
+    if (GpuSemaphore.memoryAwareYieldEnabled) GpuSemaphore.deviceSpilled()
     if (failure != null) throw failure
   }
 }

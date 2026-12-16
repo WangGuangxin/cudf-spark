@@ -791,7 +791,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       logDebug("Loading extra executor plugins: " +
         s"${extraExecutorPlugins.map(_.getClass.getName).mkString(",")}")
       extraExecutorPlugins.foreach(_.init(pluginContext, extraConf))
-      GpuSemaphore.initialize(conf.maxConcurrentGpuTasks)
+      GpuSemaphore.initialize(conf.maxConcurrentGpuTasks, conf.memoryAwareYieldEnabled)
       FileCache.init(pluginContext)
       TrafficController.initialize(conf)
     } catch {

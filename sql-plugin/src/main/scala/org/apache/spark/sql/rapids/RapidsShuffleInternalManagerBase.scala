@@ -1515,7 +1515,17 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           if (futures.nonEmpty) {
             NvtxRegistry.BATCH_WAIT {
               waitTimeStart = System.nanoTime()
-              val pending = futures.dequeue().get // wait for one future
+              // Keep the future reachable by task cleanup until GPU reacquisition succeeds.
+              val pending = try {
+                GpuSemaphore.awaitShuffleRead(futures.front)
+              } catch {
+                case e: ExecutionException =>
+                  // Failed reads have no BlockState to close. Do not rethrow the
+                  // same failure from the task completion listener.
+                  futures.dequeue()
+                  throw e
+              }
+              futures.dequeue()
               val futureWaitThisCall = System.nanoTime() - waitTimeStart
               waitTime += futureWaitThisCall
               deserWaitTimeNs.foreach(_ += futureWaitThisCall)
@@ -1538,7 +1548,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           // for our futures to finish. Either way, it's safe to block
           // here while we wait.
           waitTimeStart = System.nanoTime()
-          val res = queued.take()
+          val res = GpuSemaphore.takeShuffleResult(queued)
           var success = false
           try {
             val queueWaitThisCall = System.nanoTime() - waitTimeStart
