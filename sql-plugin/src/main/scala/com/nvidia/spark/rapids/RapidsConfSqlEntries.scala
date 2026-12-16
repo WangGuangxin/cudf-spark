@@ -1212,6 +1212,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(false)
 
+  val CROSS_TASK_SHUFFLE_SLICING = conf("spark.cudf.sql.experimental.crossTaskShuffleSlicing")
+    .doc("Fuse map-side GPU hash partitioning and D2H host slicing into cross-task scan groups.")
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val ENABLE_REGEXP = conf("spark.cudf.sql.regexp.enabled")
     .doc("Specifies whether supported regular expressions will be evaluated on the GPU. " +
       "Unsupported expressions will fall back to CPU. However, there are some known edge cases " +

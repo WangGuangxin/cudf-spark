@@ -22,6 +22,7 @@ import scala.collection.AbstractIterator
 import scala.concurrent.Future
 
 import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, ESSENTIAL_LEVEL, MODERATE_LEVEL}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
@@ -242,7 +243,30 @@ abstract class GpuShuffleExchangeExecBase(
   private lazy val serializer: GpuColumnarBatchSerializer = new GpuColumnarBatchSerializer(
     allMetrics, sparkTypes, kudoMode, useKudo, kudoBufferCopyMeasurementEnabled)
 
-  @transient lazy val inputBatchRDD: RDD[ColumnarBatch] = child.executeColumnar()
+  @transient lazy val inputBatchRDD: RDD[ColumnarBatch] = {
+    val fusedOpt = gpuOutputPartitioning match {
+      case h: GpuHashPartitioning
+          if CrossTaskFusion.shuffleSlicingEnabled(child.conf) &&
+            !CrossTaskFusion.dumping(this) &&
+            !useGPUShuffle &&
+            !h.usesKudoGPUSlicing &&
+            h.numPartitions >= 1 &&
+            h.numPartitions <= 4096 &&
+            child.output.nonEmpty &&
+            child.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) =>
+        val bound = GpuBindReferences.bindReference(h, child.output, allMetrics)
+        if (bound.children.forall(CrossTaskProjection.supportedExpr)) {
+          bound.setupDebugMetrics(allMetrics)
+          val partTime = allMetrics(GpuShuffleExchangeExecBase.METRIC_SHUFFLE_PARTITION_TIME)
+          CrossTaskFusion.executeShuffleChain(
+            this, child, CrossTaskFusion.TerminalShuffleOp(bound, partTime))
+        } else {
+          None
+        }
+      case _ => None
+    }
+    fusedOpt.getOrElse(child.executeColumnar())
+  }
 
   @transient private lazy val rangeBoundaryPlan: Option[GpuRangeBoundaryExec] =
     gpuOutputPartitioning match {
@@ -519,16 +543,20 @@ object GpuShuffleExchangeExecBase {
               }
               // Get a non-empty batch or the last batch. So still need to
               // check if it is empty for the later case.
-              if (batch.numRows > 0) {
-                val spillableBatch = SpillableColumnarBatch(batch,
-                    ACTIVE_ON_DECK_PRIORITY)
-                partitionedIter = withRetry(spillableBatch,
-                    splitSpillableInHalfByRows) { spillable =>
-                  val cb = spillable.getColumnarBatch()
-                  getParts(cb).asInstanceOf[Array[(ColumnarBatch, Int)]]
-                }
-              } else {
-                batch.close()
+              batch match {
+                case pre: CrossTaskFusion.PrePartitionedBatch =>
+                  val parts = withResource(pre)(_.takePartitions())
+                  partitionedIter = if (parts.nonEmpty) Iterator.single(parts) else Iterator.empty
+                case _ if batch.numRows > 0 =>
+                  val spillableBatch = SpillableColumnarBatch(batch,
+                      ACTIVE_ON_DECK_PRIORITY)
+                  partitionedIter = withRetry(spillableBatch,
+                      splitSpillableInHalfByRows) { spillable =>
+                    val cb = spillable.getColumnarBatch()
+                    getParts(cb).asInstanceOf[Array[(ColumnarBatch, Int)]]
+                  }
+                case _ =>
+                  batch.close()
               }
             }
             // Process the next partitioned array from the iterator

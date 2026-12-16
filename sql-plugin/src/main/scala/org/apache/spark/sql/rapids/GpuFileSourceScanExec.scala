@@ -439,7 +439,8 @@ case class GpuFileSourceScanExec(
           // Track the actual data size read from the file system, excluding data being pruned
           // by meta-level pruning.
           bf += "readBufferSize" -> createSizeMetric(DEBUG_LEVEL, "size of read buffer")
-          if (rapidsConf.get(RapidsConf.CROSS_TASK_BATCHING)) {
+          if (rapidsConf.get(RapidsConf.CROSS_TASK_BATCHING) ||
+              rapidsConf.get(RapidsConf.CROSS_TASK_SHUFFLE_SLICING)) {
             bf += FUSED_SCAN_GROUPS -> createMetric(MODERATE_LEVEL, "cross-task fused groups")
             bf += SCAN_ADMISSION_WAITS -> createMetric(MODERATE_LEVEL, "scan admission waits")
             bf += SCAN_QUEUED_GROUPS -> createMetric(MODERATE_LEVEL, "scan queued groups")

@@ -327,6 +327,22 @@ def test_cross_task_parquet_join_and_partial_agg(spark_tmp_path, chunked):
     assert_gpu_and_cpu_are_equal_collect(rollup_join_agg, conf=conf)
     assert_gpu_and_cpu_are_equal_collect(filtered_scalar_agg, conf=conf)
 
+    shuffle_conf = copy_and_update(conf, {
+        "spark.cudf.sql.experimental.crossTaskShuffleSlicing": "true",
+        "spark.cudf.sql.experimental.adaptiveInitialPartitions": "true",
+        "spark.sql.autoBroadcastJoinThreshold": "-1",
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.initialPartitionNum": "256",
+    })
+
+    def shuffle_join_query(spark):
+        f = spark.read.parquet(fact_path).filter("dt >= date'2020-01-15' and id < 36000")
+        d = spark.read.parquet(dim_path)
+        return f.join(d, f.k == d.dk, "inner").selectExpr("id", "flag", "dname", "price + disc as total")
+
+    assert_gpu_and_cpu_are_equal_collect(shuffle_join_query, conf=shuffle_conf)
+
 
 @pytest.mark.parametrize('v1_enabled_list', ["", "parquet"])
 def test_parquet_read_avoid_coalesce_incompatible_files(spark_tmp_path, v1_enabled_list):

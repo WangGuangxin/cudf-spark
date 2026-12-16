@@ -258,7 +258,7 @@ abstract class GpuBroadcastHashJoinExecBase(
         (joinType == Inner || joinType == LeftOuter ||
           joinType == LeftSemi || joinType == LeftAnti)) ||
       (buildSide == GpuBuildLeft && joinType == Inner)
-    if (!CrossTaskFusion.enabled(conf) ||
+    if (!CrossTaskFusion.anyScanBatchingEnabled(conf) ||
         isNullAwareAntiJoin || condition.isDefined ||
         !joinTypeSupported || CrossTaskFusion.dumping(this) ||
         !streamedPlan.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) ||

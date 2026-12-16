@@ -138,7 +138,7 @@ case class GpuExpandExec(
   }
 
   private[rapids] def crossTaskExpandStep(): Option[CrossTaskFusion.ExpandOp] = {
-    if (!CrossTaskBatcher.enabled(conf) ||
+    if (!CrossTaskFusion.anyScanBatchingEnabled(conf) ||
         CrossTaskFusion.dumping(this) ||
         projections.isEmpty ||
         output.isEmpty ||

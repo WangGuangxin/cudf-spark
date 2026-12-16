@@ -2126,7 +2126,7 @@ case class GpuHashAggregateExec(
       resultExpressions.zip(expectedAttrs).forall { case (r, a) =>
         r.isInstanceOf[Attribute] && r.dataType == a.dataType
       }
-    if (!CrossTaskBatcher.enabled(conf) ||
+    if (!CrossTaskFusion.anyScanBatchingEnabled(conf) ||
         uniqueModes != Seq(Partial) ||
         forceSinglePassAgg ||
         CrossTaskFusion.dumping(this) ||
@@ -2217,6 +2217,9 @@ case class GpuHashAggregateExec(
         Some(new CrossTaskFusion.PartialAggOp {
           override def outputTypes: Array[org.apache.spark.sql.types.DataType] = localOutputTypes
 
+          override def allowsPrePartitionedShuffle: Boolean =
+            !isReductionOnly && localAllowNonFullyAgg
+
           private def makeEmptyReductionTable(): cudf.Table = {
             val vecs = defaultLiterals.safeMap { lit =>
               withResource(GpuScalar.from(lit.value, lit.dataType)) { scalar =>
@@ -2303,6 +2306,58 @@ case class GpuHashAggregateExec(
             }
           }
 
+          private def aggregateSlicesToSpillable(
+              slices: Seq[CrossTaskFusion.GroupSlice]): Option[SpillableColumnarBatch] = {
+            val partialBatches = mutable.ArrayBuffer.empty[SpillableColumnarBatch]
+            var idx = 0
+            try {
+              while (idx < slices.length) {
+                val s = slices(idx)
+                idx += 1
+                if (s.batch.numRows() == 0) {
+                  withResource(s)(_ => ())
+                } else {
+                  val tagged = tagBatch(s.batch, s.taskIds)
+                  partialBatches += computeAggregateAndClose(aggMetrics, tagged, fusedHelper)
+                }
+              }
+              if (partialBatches.isEmpty) {
+                None
+              } else if (partialBatches.length == 1) {
+                val sole = partialBatches.head
+                partialBatches.clear()
+                Some(sole)
+              } else {
+                val taggedTypes =
+                  org.apache.spark.sql.types.IntegerType +: localOutputTypes
+                val tables = partialBatches.toSeq.safeMap { sb =>
+                  withResource(sb.getColumnarBatch())(GpuColumnVector.from)
+                }
+                partialBatches.safeClose()
+                partialBatches.clear()
+                val concatBatch = withResource(tables) { tbls =>
+                  withResource(cudf.Table.concatenate(tbls: _*)) { mt =>
+                    GpuColumnVector.from(mt, taggedTypes)
+                  }
+                }
+                if (!isReductionOnly && localAllowNonFullyAgg) {
+                  Some(SpillableColumnarBatch(
+                    concatBatch, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
+                } else {
+                  Some(computeAggregateAndClose(aggMetrics, concatBatch, fusedMergeHelper))
+                }
+              }
+            } catch {
+              case t: Throwable =>
+                while (idx < slices.length) {
+                  withResource(slices(idx))(_ => ())
+                  idx += 1
+                }
+                partialBatches.safeClose()
+                throw t
+            }
+          }
+
           override def evaluateGroupSlices(
               slices: Seq[CrossTaskFusion.GroupSlice],
               numTasks: Int): CrossTaskFusion.GroupResult = {
@@ -2310,58 +2365,38 @@ case class GpuHashAggregateExec(
               val head = slices.head
               evaluateGroup(head.batch, head.taskIds, numTasks)
             } else {
-              val partialBatches = mutable.ArrayBuffer.empty[SpillableColumnarBatch]
-              var idx = 0
-              val finalSpillableOpt = try {
-                while (idx < slices.length) {
-                  val s = slices(idx)
-                  idx += 1
-                  if (s.batch.numRows() == 0) {
-                    withResource(s)(_ => ())
-                  } else {
-                    val tagged = tagBatch(s.batch, s.taskIds)
-                    partialBatches += computeAggregateAndClose(aggMetrics, tagged, fusedHelper)
-                  }
-                }
-                if (partialBatches.isEmpty) {
-                  None
-                } else if (partialBatches.length == 1) {
-                  val sole = partialBatches.head
-                  partialBatches.clear()
-                  Some(sole)
-                } else {
-                  val taggedTypes =
-                    org.apache.spark.sql.types.IntegerType +: localOutputTypes
-                  val tables = partialBatches.toSeq.safeMap { sb =>
-                    withResource(sb.getColumnarBatch())(GpuColumnVector.from)
-                  }
-                  partialBatches.safeClose()
-                  partialBatches.clear()
-                  val concatBatch = withResource(tables) { tbls =>
-                    withResource(cudf.Table.concatenate(tbls: _*)) { mt =>
-                      GpuColumnVector.from(mt, taggedTypes)
-                    }
-                  }
-                  if (!isReductionOnly && localAllowNonFullyAgg) {
-                    Some(SpillableColumnarBatch(
-                      concatBatch, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
-                  } else {
-                    Some(computeAggregateAndClose(aggMetrics, concatBatch, fusedMergeHelper))
-                  }
-                }
-              } catch {
-                case t: Throwable =>
-                  while (idx < slices.length) {
-                    withResource(slices(idx))(_ => ())
-                    idx += 1
-                  }
-                  partialBatches.safeClose()
-                  throw t
-              }
-              finalSpillableOpt match {
+              aggregateSlicesToSpillable(slices) match {
                 case Some(aggSpillable) => splitAggregated(aggSpillable, numTasks)
                 case None => emptyGroupResult(numTasks)
               }
+            }
+          }
+
+          override def evaluateGroupSlicesAndShuffle(
+              slices: Seq[CrossTaskFusion.GroupSlice],
+              numTasks: Int,
+              shuffleOp: CrossTaskFusion.TerminalShuffleOp): CrossTaskFusion.GroupResult = {
+            aggregateSlicesToSpillable(slices) match {
+              case None =>
+                CrossTaskFusion.GroupResult(
+                  Array.empty,
+                  Array.fill(numTasks)(false),
+                  Some(Array.fill(numTasks)(Array.empty)))
+              case Some(aggSpillable) =>
+                val hostParts = withResource(aggSpillable) { _ =>
+                  withResource(aggSpillable.getColumnarBatch()) { aggBatch =>
+                    val outIds = aggBatch.column(0).asInstanceOf[GpuColumnVector].incRefCount()
+                    closeOnExcept(outIds) { _ =>
+                      val dataCols = (1 until aggBatch.numCols()).safeMap { i =>
+                        aggBatch.column(i).asInstanceOf[GpuColumnVector].incRefCount()
+                      }
+                      val dataBatch = new ColumnarBatch(dataCols.toArray, aggBatch.numRows())
+                      shuffleOp.partitionGroup(dataBatch, outIds, numTasks)
+                    }
+                  }
+                }
+                CrossTaskFusion.GroupResult(
+                  Array.empty, Array.fill(numTasks)(false), Some(hostParts))
             }
           }
 
@@ -2394,47 +2429,65 @@ case class GpuHashAggregateExec(
                       Iterator.single(done)
                     case _ =>
                       val combinedSource = Iterator.single(first) ++ source
-                      val localInputRows = new LocalGpuMetric
-                      val firstPassIter = combinedSource.flatMap {
-                        case done: CrossTaskFusion.Done =>
-                          scanRows += done.inputRows - done.numRows()
-                          localInputRows += done.inputRows
-                          if (isReductionOnly && done.emptyReduction) {
-                            done.close()
-                            Iterator.empty
-                          } else {
-                            Iterator.single(SpillableColumnarBatch(
-                              done, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
-                          }
-                        case raw =>
-                          val stepped = fallbackSteps(raw)
-                          val nonEmpty = if (isReductionOnly) {
-                            stepped.flatMap { cb =>
-                              if (cb.numRows() > 0) Some(cb) else withResource(cb)(_ => None)
-                            }
-                          } else {
-                            stepped
-                          }
-                          val splitIter = new PreProjectSplitIterator(
-                            nonEmpty, singleHelper.preStepBound, aggMetrics.opTime,
-                            aggMetrics.numPreSplits)
-                          GpuAggFirstPassIterator(
-                            splitIter.map { cb =>
-                              localInputRows += cb.numRows()
-                              cb
-                            },
-                            singleHelper,
-                            aggMetrics)
+                      val prePartitioned = mutable.ArrayBuffer.empty[ColumnarBatch]
+                      val nonPrePartitioned = mutable.ArrayBuffer.empty[ColumnarBatch]
+                      while (combinedSource.hasNext) {
+                        combinedSource.next() match {
+                          case pre: CrossTaskFusion.PrePartitionedBatch =>
+                            scanRows += pre.inputRows - pre.numRows()
+                            aggMetrics.numOutputRows += pre.numRows()
+                            aggMetrics.numOutputBatches += 1
+                            prePartitioned += pre
+                          case other =>
+                            nonPrePartitioned += other
+                        }
                       }
-                      val postBound = GpuAggFinalPassIterator.setupReferences(
-                        groupingExprs, aggregateExprs, aggregateAttrs, resultExprs, modeInfo,
-                        localAllMetrics)
-                      val mergeIter = new GpuMergeAggregateIterator(
-                        new CloseableBufferedIterator(firstPassIter),
-                        inputAttrs, groupingExprs, aggregateExprs, aggregateAttrs, resultExprs,
-                        modeInfo, aggMetrics, targetBatchSize, execConf,
-                        localAllowNonFullyAgg, localSkipRatio, localInputRows, localAllMetrics)
-                      GpuAggFinalPassIterator.makeIter(mergeIter, postBound, aggMetrics)
+                      if (nonPrePartitioned.isEmpty) {
+                        prePartitioned.iterator
+                      } else {
+                        val localInputRows = new LocalGpuMetric
+                        val firstPassIter = nonPrePartitioned.iterator.flatMap {
+                          case done: CrossTaskFusion.Done =>
+                            scanRows += done.inputRows - done.numRows()
+                            localInputRows += done.inputRows
+                            if (isReductionOnly && done.emptyReduction) {
+                              done.close()
+                              Iterator.empty
+                            } else {
+                              Iterator.single(SpillableColumnarBatch(
+                                done, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
+                            }
+                          case raw =>
+                            val stepped = fallbackSteps(raw)
+                            val nonEmpty = if (isReductionOnly) {
+                              stepped.flatMap { cb =>
+                                if (cb.numRows() > 0) Some(cb) else withResource(cb)(_ => None)
+                              }
+                            } else {
+                              stepped
+                            }
+                            val splitIter = new PreProjectSplitIterator(
+                              nonEmpty, singleHelper.preStepBound, aggMetrics.opTime,
+                              aggMetrics.numPreSplits)
+                            GpuAggFirstPassIterator(
+                              splitIter.map { cb =>
+                                localInputRows += cb.numRows()
+                                cb
+                              },
+                              singleHelper,
+                              aggMetrics)
+                        }
+                        val postBound = GpuAggFinalPassIterator.setupReferences(
+                          groupingExprs, aggregateExprs, aggregateAttrs, resultExprs, modeInfo,
+                          localAllMetrics)
+                        val mergeIter = new GpuMergeAggregateIterator(
+                          new CloseableBufferedIterator(firstPassIter),
+                          inputAttrs, groupingExprs, aggregateExprs, aggregateAttrs, resultExprs,
+                          modeInfo, aggMetrics, targetBatchSize, execConf,
+                          localAllowNonFullyAgg, localSkipRatio, localInputRows, localAllMetrics)
+                        prePartitioned.iterator ++
+                          GpuAggFinalPassIterator.makeIter(mergeIter, postBound, aggMetrics)
+                      }
                   }
                 }
               }

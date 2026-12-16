@@ -106,6 +106,14 @@ trait GpuPartitioning extends Partitioning with Serializable {
     batches
   }
 
+  protected final def maxCpuShuffleBatchSize: Long = maxCpuBatchSize
+
+  protected final def shuffleD2hCopyTime: GpuMetric = d2hCopyTime
+
+  protected final def resliceHostBatch(
+      batch: ColumnarBatch,
+      numSlices: Int): Seq[ColumnarBatch] = reslice(batch, numSlices)
+
   private def reslice(batch: ColumnarBatch, numSlices: Int): Seq[ColumnarBatch] = {
     if (batch.numCols() > 0) {
       withResource(batch) { _ =>

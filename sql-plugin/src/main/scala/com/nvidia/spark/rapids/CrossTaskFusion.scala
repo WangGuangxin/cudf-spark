@@ -47,6 +47,12 @@ object CrossTaskFusion {
   def enabled(conf: org.apache.spark.sql.internal.SQLConf): Boolean =
     CrossTaskBatcher.enabled(conf)
 
+  def shuffleSlicingEnabled(conf: org.apache.spark.sql.internal.SQLConf): Boolean =
+    RapidsConf.CROSS_TASK_SHUFFLE_SLICING.get(conf)
+
+  def anyScanBatchingEnabled(conf: org.apache.spark.sql.internal.SQLConf): Boolean =
+    enabled(conf) || shuffleSlicingEnabled(conf)
+
   def active(scanId: Long): Option[Pipeline] = Option(current.get()).filter(_.scanId == scanId)
 
   private[rapids] def during[T](pipeline: Pipeline)(body: => T): T = {
@@ -59,15 +65,44 @@ object CrossTaskFusion {
 
   // Own the columns in the same way as a regular ColumnarBatch. Only the immediate consumer
   // sees the marker. Returning an ordinary batch on the slow path is always unambiguous.
-  final class Done(
+  class Done(
       batch: ColumnarBatch,
       val inputRows: Int,
       val emptyReduction: Boolean = false)
       extends ColumnarBatch(Array.tabulate(batch.numCols())(batch.column), batch.numRows())
 
+  final class PrePartitionedBatch(
+      private val partitions: Array[(ColumnarBatch, Int)],
+      totalRows: Int,
+      inputRows: Int,
+      emptyReduction: Boolean = false)
+      extends Done(new ColumnarBatch(Array.empty, totalRows), inputRows, emptyReduction) {
+    private var taken = false
+
+    def takePartitions(): Array[(ColumnarBatch, Int)] = {
+      if (taken) {
+        Array.empty
+      } else {
+        taken = true
+        partitions
+      }
+    }
+
+    override def close(): Unit = {
+      super.close()
+      if (!taken) {
+        taken = true
+        partitions.map(_._1).safeClose()
+      }
+    }
+  }
+
   final class Ready(batch: ColumnarBatch) extends SingleGpuColumnarBatchIterator(batch)
 
-  final case class GroupResult(tables: Array[Table], emptyReductions: Array[Boolean])
+  final case class GroupResult(
+      tables: Array[Table],
+      emptyReductions: Array[Boolean],
+      hostPartitions: Option[Array[Array[(ColumnarBatch, Int)]]] = None)
 
   final case class GroupSlice(
       batch: ColumnarBatch,
@@ -351,8 +386,51 @@ object CrossTaskFusion {
     }
   }
 
+  final case class TerminalShuffleOp(
+      partitioner: GpuHashPartitioningBase,
+      partitionTime: GpuMetric) extends Serializable {
+    def partitionGroup(
+        batch: ColumnarBatch,
+        taskIds: GpuColumnVector,
+        numTasks: Int): Array[Array[(ColumnarBatch, Int)]] =
+      partitioner.partitionGroupToHostAndClose(batch, taskIds, numTasks, partitionTime)
+
+    def partitionGroupSlices(
+        slices: Seq[GroupSlice],
+        numTasks: Int): Array[Array[(ColumnarBatch, Int)]] = {
+      if (slices.length == 1) {
+        val head = slices.head
+        partitionGroup(head.batch, head.taskIds, numTasks)
+      } else {
+        val perSlice = ArrayBuffer.empty[Array[Array[(ColumnarBatch, Int)]]]
+        var i = 0
+        try {
+          while (i < slices.length) {
+            val s = slices(i)
+            i += 1
+            perSlice += partitionGroup(s.batch, s.taskIds, numTasks)
+          }
+          val merged = Array.tabulate(numTasks) { t =>
+            perSlice.iterator.flatMap(_(t).iterator).toArray
+          }
+          perSlice.clear()
+          merged
+        } catch {
+          case t: Throwable =>
+            while (i < slices.length) {
+              withResource(slices(i))(_ => ())
+              i += 1
+            }
+            perSlice.foreach(_.foreach(_.map(_._1).safeClose()))
+            throw t
+        }
+      }
+    }
+  }
+
   trait PartialAggOp extends Serializable {
     def outputTypes: Array[DataType]
+    def allowsPrePartitionedShuffle: Boolean = false
     def evaluateGroup(
         batch: ColumnarBatch,
         taskIds: GpuColumnVector,
@@ -362,6 +440,11 @@ object CrossTaskFusion {
       val head = slices.head
       evaluateGroup(head.batch, head.taskIds, numTasks)
     }
+    def evaluateGroupSlicesAndShuffle(
+        slices: Seq[GroupSlice],
+        numTasks: Int,
+        shuffleOp: TerminalShuffleOp): GroupResult =
+      throw new UnsupportedOperationException("Pre-partitioned shuffle not supported")
     def consumeTask(
         source: Iterator[ColumnarBatch],
         scanRows: GpuMetric,
@@ -421,10 +504,11 @@ object CrossTaskFusion {
       outputTypes: Array[DataType],
       steps: Seq[StepOp],
       terminalAgg: Option[PartialAggOp],
-      scanRows: GpuMetric) {
+      scanRows: GpuMetric,
+      terminalShuffle: Option[TerminalShuffleOp] = None) {
 
     def hasJoinsOrAgg: Boolean =
-      terminalAgg.isDefined || steps.exists {
+      terminalAgg.isDefined || terminalShuffle.isDefined || steps.exists {
         case _: BroadcastJoinOp | _: ExpandOp => true
         case _ => false
       }
@@ -448,10 +532,15 @@ object CrossTaskFusion {
         idx += 1
       }
 
-      terminalAgg match {
-        case Some(agg) =>
+      (terminalAgg, terminalShuffle) match {
+        case (Some(agg), Some(shuf)) =>
+          agg.evaluateGroupSlicesAndShuffle(curSlices, numTasks, shuf)
+        case (Some(agg), None) =>
           agg.evaluateGroupSlices(curSlices, numTasks)
-        case None =>
+        case (None, Some(shuf)) =>
+          val hostParts = shuf.partitionGroupSlices(curSlices, numTasks)
+          GroupResult(Array.empty, Array.fill(numTasks)(false), Some(hostParts))
+        case (None, None) =>
           if (curSlices.length == 1) {
             val tables = splitSliceToTables(curSlices.head, counts, numTasks)
             GroupResult(tables, Array.fill(numTasks)(false))
@@ -546,9 +635,37 @@ object CrossTaskFusion {
     }
   }
 
+  def executeShuffleChain(
+      exchangeNode: GpuExec,
+      childPlan: SparkPlan,
+      shuffleOp: TerminalShuffleOp): Option[RDD[ColumnarBatch]] = {
+    if (!shuffleSlicingEnabled(exchangeNode.conf) || dumping(exchangeNode)) {
+      None
+    } else {
+      val outTypes = childPlan.output.map(_.dataType).toArray
+      if (outTypes.isEmpty || !outTypes.forall(CrossTaskProjection.supportedType)) {
+        None
+      } else {
+        val (terminalAgg, startNode) = childPlan match {
+          case agg: GpuHashAggregateExec =>
+            agg.crossTaskAggStep().filter(_.allowsPrePartitionedShuffle) match {
+              case Some(aggStep) => (Some(aggStep), agg.child)
+              case None => (None, childPlan)
+            }
+          case _ => (None, childPlan)
+        }
+        if (childPlan.isInstanceOf[GpuHashAggregateExec] && terminalAgg.isEmpty) {
+          None
+        } else {
+          buildChainRdd(startNode, outTypes, exchangeNode.id, terminalAgg, None, Some(shuffleOp))
+        }
+      }
+    }
+  }
+
   /**
    * Walk down from a candidate top operator (`GpuHashAggregateExec`,
-   * `GpuBroadcastHashJoinExecBase`, `GpuProjectExec`, or `GpuFilterExec`) to a
+   * `GpuBroadcastHashJoinExecBase`, `GpuExpandExec`, `GpuProjectExec`, or `GpuFilterExec`) to a
    * `GpuFileSourceScanExec` over Parquet, collecting intermediate stages.
    */
   def executeChain(topNode: GpuExec): Option[RDD[ColumnarBatch]] = {
@@ -580,114 +697,125 @@ object CrossTaskFusion {
       }
 
       topSpec.flatMap { case (terminalAgg, startNode, topOutputTypes, topId, trailingCoalesce) =>
-        val reversedOps = new ArrayBuffer[StepOp]()
-        var cur: SparkPlan = startNode
-        var reachedScan: Option[GpuFileSourceScanExec] = None
-        var supportedChain = true
+        buildChainRdd(startNode, topOutputTypes, topId, terminalAgg, trailingCoalesce, None)
+      }
+    }
+  }
 
-        while (supportedChain && reachedScan.isEmpty) {
-          if (dumping(cur)) {
-            supportedChain = false
-          } else {
-            cur match {
-              case scan: GpuFileSourceScanExec
-                  if !scan.queryUsesInputFile && !scan.queryUsesInputFileName &&
-                    scan.relation.fileFormat.isInstanceOf[GpuReadParquetFileFormat] &&
-                    scan.output.nonEmpty &&
-                    scan.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) =>
-                reachedScan = Some(scan)
+  private def buildChainRdd(
+      startNode: SparkPlan,
+      topOutputTypes: Array[DataType],
+      topId: Int,
+      terminalAgg: Option[PartialAggOp],
+      trailingCoalesce: Option[GpuCoalesceBatches],
+      terminalShuffle: Option[TerminalShuffleOp]): Option[RDD[ColumnarBatch]] = {
+    val reversedOps = new ArrayBuffer[StepOp]()
+    var cur: SparkPlan = startNode
+    var reachedScan: Option[GpuFileSourceScanExec] = None
+    var supportedChain = true
 
-              case c: GpuCoalesceBatches if c.goal.isInstanceOf[TargetSize] =>
-                cur = c.child
+    while (supportedChain && reachedScan.isEmpty) {
+      if (dumping(cur)) {
+        supportedChain = false
+      } else {
+        cur match {
+          case scan: GpuFileSourceScanExec
+              if !scan.queryUsesInputFile && !scan.queryUsesInputFileName &&
+                scan.relation.fileFormat.isInstanceOf[GpuReadParquetFileFormat] &&
+                scan.output.nonEmpty &&
+                scan.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) =>
+            reachedScan = Some(scan)
 
-              case f: GpuFilterExec =>
-                val bound = GpuBindReferences.bindGpuReferencesTiered(
-                  Seq(f.condition), f.child.output, f.conf, f.allMetrics)
-                if (CrossTaskProjection.supported(bound) &&
-                    f.child.output.forall(a => CrossTaskProjection.supportedType(a.dataType))) {
-                  reversedOps += FilterOp(
-                    bound,
-                    f.gpuLongMetric(NUM_OUTPUT_ROWS),
-                    f.gpuLongMetric(NUM_OUTPUT_BATCHES),
-                    f.gpuLongMetric(OP_TIME_LEGACY))
-                  cur = f.child
-                } else {
-                  supportedChain = false
-                }
+          case c: GpuCoalesceBatches if c.goal.isInstanceOf[TargetSize] =>
+            cur = c.child
 
-              case p: GpuProjectExec =>
-                val groupBound = GpuBindReferences.bindGpuReferencesTiered(
-                  p.projectList, p.child.output, p.conf, p.allMetrics)
-                if ((p.projectList.isEmpty || CrossTaskProjection.supported(groupBound)) &&
-                    p.child.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) &&
-                    p.output.forall(a => CrossTaskProjection.supportedType(a.dataType))) {
-                  val singleBound = GpuBindReferences.bindGpuReferencesTiered(
-                    p.projectList, p.child.output, p.conf, p.allMetrics,
-                    enableAst = RapidsConf.ENABLE_PROJECT_AST.get(p.conf),
-                    enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(p.conf))
-                  reversedOps += ProjectOp(
-                    groupBound,
-                    singleBound,
-                    p.enablePreSplit,
-                    p.allMetrics.getOrElse(KEY_NUM_PRE_SPLIT, NoopMetric),
-                    p.gpuLongMetric(NUM_OUTPUT_ROWS),
-                    p.gpuLongMetric(NUM_OUTPUT_BATCHES),
-                    p.gpuLongMetric(OP_TIME_LEGACY))
-                  cur = p.child
-                } else {
-                  supportedChain = false
-                }
+          case f: GpuFilterExec =>
+            val bound = GpuBindReferences.bindGpuReferencesTiered(
+              Seq(f.condition), f.child.output, f.conf, f.allMetrics)
+            if (CrossTaskProjection.supported(bound) &&
+                f.child.output.forall(a => CrossTaskProjection.supportedType(a.dataType))) {
+              reversedOps += FilterOp(
+                bound,
+                f.gpuLongMetric(NUM_OUTPUT_ROWS),
+                f.gpuLongMetric(NUM_OUTPUT_BATCHES),
+                f.gpuLongMetric(OP_TIME_LEGACY))
+              cur = f.child
+            } else {
+              supportedChain = false
+            }
 
-              case bhj: GpuBroadcastHashJoinExecBase =>
-                bhj.crossTaskJoinStep() match {
-                  case Some((joinOp, nextPlan)) =>
-                    reversedOps += joinOp
-                    cur = nextPlan
-                  case None =>
-                    supportedChain = false
-                }
+          case p: GpuProjectExec =>
+            val groupBound = GpuBindReferences.bindGpuReferencesTiered(
+              p.projectList, p.child.output, p.conf, p.allMetrics)
+            if ((p.projectList.isEmpty || CrossTaskProjection.supported(groupBound)) &&
+                p.child.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) &&
+                p.output.forall(a => CrossTaskProjection.supportedType(a.dataType))) {
+              val singleBound = GpuBindReferences.bindGpuReferencesTiered(
+                p.projectList, p.child.output, p.conf, p.allMetrics,
+                enableAst = RapidsConf.ENABLE_PROJECT_AST.get(p.conf),
+                enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(p.conf))
+              reversedOps += ProjectOp(
+                groupBound,
+                singleBound,
+                p.enablePreSplit,
+                p.allMetrics.getOrElse(KEY_NUM_PRE_SPLIT, NoopMetric),
+                p.gpuLongMetric(NUM_OUTPUT_ROWS),
+                p.gpuLongMetric(NUM_OUTPUT_BATCHES),
+                p.gpuLongMetric(OP_TIME_LEGACY))
+              cur = p.child
+            } else {
+              supportedChain = false
+            }
 
-              case expand: GpuExpandExec =>
-                expand.crossTaskExpandStep() match {
-                  case Some(expandOp) =>
-                    reversedOps += expandOp
-                    cur = expand.child
-                  case None =>
-                    supportedChain = false
-                }
-
-              case _ =>
+          case bhj: GpuBroadcastHashJoinExecBase =>
+            bhj.crossTaskJoinStep() match {
+              case Some((joinOp, nextPlan)) =>
+                reversedOps += joinOp
+                cur = nextPlan
+              case None =>
                 supportedChain = false
             }
-          }
-        }
 
-        reachedScan.flatMap { scan =>
-          val ops = reversedOps.reverse.toSeq
-          if (ops.isEmpty && terminalAgg.isEmpty) {
-            None
-          } else {
-            val scanIdOpt = scan.allMetrics.get(NUM_OUTPUT_BATCHES).collect {
-              case WrappedGpuMetric(metric, _) => metric.id
+          case expand: GpuExpandExec =>
+            expand.crossTaskExpandStep() match {
+              case Some(expandOp) =>
+                reversedOps += expandOp
+                cur = expand.child
+              case None =>
+                supportedChain = false
             }
-            scanIdOpt.map { id =>
-              val scanInputTypes = scan.output.map(_.dataType).toArray
-              val pipeline = Pipeline(
-                id,
-                topId,
-                scanInputTypes,
-                topOutputTypes,
-                ops,
-                terminalAgg,
-                scan.gpuLongMetric(NUM_OUTPUT_ROWS))
-              val fusedRdd = scan.executeColumnar().mapPartitions(pipeline.consume)
-              trailingCoalesce match {
-                case Some(c) if terminalAgg.isEmpty =>
-                  c.coalesceProjected(fusedRdd, topOutputTypes)
-                case _ =>
-                  fusedRdd
-              }
-            }
+
+          case _ =>
+            supportedChain = false
+        }
+      }
+    }
+
+    reachedScan.flatMap { scan =>
+      val ops = reversedOps.reverse.toSeq
+      if (ops.isEmpty && terminalAgg.isEmpty && terminalShuffle.isEmpty) {
+        None
+      } else {
+        val scanIdOpt = scan.allMetrics.get(NUM_OUTPUT_BATCHES).collect {
+          case WrappedGpuMetric(metric, _) => metric.id
+        }
+        scanIdOpt.map { id =>
+          val scanInputTypes = scan.output.map(_.dataType).toArray
+          val pipeline = Pipeline(
+            id,
+            topId,
+            scanInputTypes,
+            topOutputTypes,
+            ops,
+            terminalAgg,
+            scan.gpuLongMetric(NUM_OUTPUT_ROWS),
+            terminalShuffle)
+          val fusedRdd = scan.executeColumnar().mapPartitions(pipeline.consume)
+          trailingCoalesce match {
+            case Some(c) if terminalAgg.isEmpty && terminalShuffle.isEmpty =>
+              c.coalesceProjected(fusedRdd, topOutputTypes)
+            case _ =>
+              fusedRdd
           }
         }
       }
