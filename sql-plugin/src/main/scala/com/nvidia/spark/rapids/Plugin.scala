@@ -33,7 +33,7 @@ import com.nvidia.spark.rapids.RapidsConf.AllowMultipleJars
 import com.nvidia.spark.rapids.RapidsPluginUtils.buildInfoEvent
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.filecache.{FileCache, FileCacheLocalityManager, FileCacheLocalityMsg}
-import com.nvidia.spark.rapids.io.async.TrafficController
+import com.nvidia.spark.rapids.io.async.{ExecutorIoPipeline, TrafficController}
 import com.nvidia.spark.rapids.jni.{GpuTimeZoneDB, Hash, JSONUtils, RmmSpark, TaskPriority}
 import com.nvidia.spark.rapids.parquet.HybridScanPipeline
 import com.nvidia.spark.rapids.perf.HistoryHeuristics
@@ -794,6 +794,9 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       GpuSemaphore.initialize(conf.maxConcurrentGpuTasks)
       FileCache.init(pluginContext)
       TrafficController.initialize(conf)
+      if (conf.get(RapidsConf.ADAPTIVE_IO_PIPELINE)) {
+        ExecutorIoPipeline.start(numCores)
+      }
     } catch {
       // Exceptions in executor plugin can cause a single thread to die but the executor process
       // sticks around without any useful info until it hearbeat times out. Print what happened
@@ -866,6 +869,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),
         () => HybridScanPipeline.shutdown(),
+        () => ExecutorIoPipeline.stop(),
         // Closed before the device teardown, so no reclaim starts during it, and the one in
         // flight stops at its next free, which close() waits for.
         () => Option(ucxReclaimEndpoint).foreach(_.close()),

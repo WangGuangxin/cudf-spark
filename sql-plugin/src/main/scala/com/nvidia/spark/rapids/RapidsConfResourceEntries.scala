@@ -392,6 +392,13 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       .integerConf
       .createWithDefault(0)
 
+  val ADAPTIVE_IO_PIPELINE = conf("spark.cudf.sql.experimental.adaptiveIoPipeline")
+    .doc("Adjust scan concurrency to GPU and shuffle load. Keep shuffle pool limits fixed.")
+    .startupOnly()
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val GPU_BATCH_SIZE_BYTES = conf("spark.cudf.sql.batchSizeBytes")
     .doc("Set the target number of bytes for a GPU batch. Splits sizes for input data " +
       "is covered by separate configs.")

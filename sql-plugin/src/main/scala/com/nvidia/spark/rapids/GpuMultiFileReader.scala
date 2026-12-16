@@ -233,6 +233,9 @@ object MultiFileReaderThreadPool extends Logging {
           boundedConf.waitMemTimeoutMs)
     }
     threadPoolExecutor.allowCoreThreadTimeOut(true)
+    if (!conf.stageLevelPool) {
+      ExecutorIoPipeline.register("scan", threadPoolExecutor)
+    }
     threadPoolExecutor
   }
 
@@ -1607,7 +1610,13 @@ abstract class MultiFileCoalescingPartitionReaderBase(
 
     def ready: Boolean = tasks.forall(_.isDone)
 
-    def await(): Seq[DataBlockBase] = collectBlocks()
+    def await(): Seq[DataBlockBase] = {
+      if (ExecutorIoPipeline.isRunning && !ready) {
+        GpuSemaphore.awaitScanCopies(TaskContext.get())(collectBlocks())
+      } else {
+        collectBlocks()
+      }
+    }
 
     private def collectBlocks(): Seq[DataBlockBase] = {
       val all = new ArrayBuffer[DataBlockBase]()

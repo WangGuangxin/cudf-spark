@@ -161,6 +161,16 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
     }
   }
 
+  // Polling the queue must neither wait behind admissions nor change their priority.
+  private[rapids] def sampleLoad(): Option[SemaphoreLoad] = {
+    if (lock.tryLock()) {
+      try Some(SemaphoreLoad(currentConcurrentGpuTasksNum, waitingQueue.size()))
+      finally lock.unlock()
+    } else {
+      None
+    }
+  }
+
   private def canAcquire(numPermits: Long): Boolean = {
     val hasPermits = occupiedSlots + numPermits <= maxPermits
     val withinTaskLimit = maxConcurrentGpuTasksLimit <= 0 ||
@@ -168,3 +178,5 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
     hasPermits && withinTaskLimit
   }
 }
+
+private[rapids] case class SemaphoreLoad(holders: Long, waiting: Int)

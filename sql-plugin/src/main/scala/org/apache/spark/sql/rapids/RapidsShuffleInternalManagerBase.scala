@@ -31,6 +31,7 @@ import com.nvidia.spark.rapids.NvtxRegistry
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
+import com.nvidia.spark.rapids.io.async.ExecutorIoPipeline
 import com.nvidia.spark.rapids.jni.kudo.OpenByteArrayOutputStream
 import com.nvidia.spark.rapids.shuffle.{CatalogShuffleRequestHandler, RapidsShuffleServer, RapidsShuffleTransport}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
@@ -222,12 +223,15 @@ object RapidsShuffleInternalManagerBase extends Logging {
           .setNameFormat("rapids-shuffle-merger-%d")
           .setDaemon(true)
           .build())
+        ExecutorIoPipeline.register("writer", writerPool)
+        ExecutorIoPipeline.register("merger", mergerPool)
       }
       if (numReaderThreads > 0) {
         readerPool = Executors.newFixedThreadPool(numReaderThreads, new ThreadFactoryBuilder()
           .setNameFormat("rapids-shuffle-reader-%d")
           .setDaemon(true)
           .build())
+        ExecutorIoPipeline.register("reader", readerPool)
       }
     }
   }

@@ -184,6 +184,24 @@ object GpuSemaphore {
   // Use getInstance for all operations except monitoring an already initialized semaphore.
   @volatile private var instance: GpuSemaphore = _
 
+  // A background sampler must never initialize the semaphore, including during shutdown.
+  private[rapids] def sampleLoad(): Option[SemaphoreLoad] =
+    Option(instance).flatMap(_.semaphore.sampleLoad())
+
+  // A scan can return to host I/O after decoding a previous chunk. Only yield a task
+  // permit that this thread owns exclusively, and only when another task can use it.
+  // The caller still owns all host buffers if waiting or readmission fails.
+  private[rapids] def awaitScanCopies[T](tc: TaskContext)(waitForCopies: => T): T = {
+    val sem = instance
+    val yielded = tc != null && sem != null && (tc ne scanPermit.get()) &&
+      sem.releaseForScan(tc)
+    val result = waitForCopies
+    if (yielded) {
+      sem.acquireIfNecessary(tc)
+    }
+    result
+  }
+
   private def getInstance: GpuSemaphore = {
     if (instance == null) {
       GpuSemaphore.synchronized {
@@ -388,6 +406,11 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
    */
   def isHoldingSemaphore: Boolean = synchronized {
     hasSemaphore
+  }
+
+  def isSoleOwner: Boolean = synchronized {
+    hasSemaphore && activeThreads.size() == 1 &&
+      activeThreads.contains(Thread.currentThread()) && blockedThreads.isEmpty
   }
 
   /**
@@ -645,6 +668,22 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
       taskInfo.blockUntilReady(semaphore)
       GpuDeviceManager.initializeFromTask()
       stageEstimate.addTaskIfNeeded(taskAttemptId)
+    }
+  }
+
+  private def releaseForScan(context: TaskContext): Boolean = {
+    val info = tasks.get(context.taskAttemptId())
+    if (info == null) {
+      false
+    } else {
+      info.synchronized {
+        if (info.isSoleOwner && semaphore.sampleLoad().exists(_.waiting > 0)) {
+          releaseIfNecessary(context)
+          true
+        } else {
+          false
+        }
+      }
     }
   }
 

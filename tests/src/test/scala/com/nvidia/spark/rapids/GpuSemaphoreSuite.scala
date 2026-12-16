@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.concurrent.{FutureTask, TimeUnit}
+
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.Arm.withResource
@@ -23,6 +25,8 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.concurrent.{TimeLimitedTests, TimeLimits}
+import org.scalatest.concurrent.Eventually.eventually
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 import org.scalatestplus.mockito.MockitoSugar
@@ -126,6 +130,72 @@ class GpuSemaphoreSuite extends AnyFunSuite
       assert(!GpuSemaphore.beforeFirstAcquire(owner))
     } finally {
       GpuSemaphore.releaseIfNecessary(owner)
+    }
+  }
+
+  test("scan copies leave the first acquisition and uncontended ownership unchanged") {
+    GpuDeviceManager.setRmmTaskInitEnabled(false)
+    val owner = mockContext(1)
+    assert(GpuSemaphore.awaitScanCopies(owner)(42) == 42)
+    verify(owner, never()).addTaskCompletionListener[Unit](any())
+    GpuSemaphore.acquireIfNecessary(owner)
+    try {
+      val before = GpuSemaphore.getLastSemAcqAndRelTime(owner)
+      GpuSemaphore.awaitScanCopies(owner) {
+        assert(GpuSemaphore.getLastSemAcqAndRelTime(owner) == before)
+      }
+      assert(GpuSemaphore.getLastSemAcqAndRelTime(owner) == before)
+    } finally {
+      GpuSemaphore.releaseIfNecessary(owner)
+    }
+  }
+
+  for (failed <- Seq(false, true)) {
+    test(s"scan copy waits hand off a contended permit, copy failure = $failed") {
+      GpuDeviceManager.setRmmTaskInitEnabled(false)
+      GpuSemaphore.initialize(1)
+      val owner = mockContext(1)
+      val other = mockContext(2)
+      GpuSemaphore.acquireIfNecessary(owner)
+      val waiter = new FutureTask[Boolean](() => {
+        GpuSemaphore.acquireIfNecessary(other)
+        try {
+          GpuSemaphore.getLastSemAcqAndRelTime(other)._1 > 0
+        } finally {
+          GpuSemaphore.releaseIfNecessary(other)
+        }
+      })
+      val thread = new Thread(waiter)
+      thread.start()
+      try {
+        eventually(Timeout(Span(5, Seconds))) {
+          assert(GpuSemaphore.sampleLoad().contains(SemaphoreLoad(1, 1)))
+        }
+        val foreign = new FutureTask[Long](() => GpuSemaphore.awaitScanCopies(owner) {
+          GpuSemaphore.getLastSemAcqAndRelTime(owner)._2
+        })
+        new Thread(foreign).start()
+        assert(foreign.get(5, TimeUnit.SECONDS) == 0L)
+        val error = new InterruptedException("interrupted scan")
+        def waitForCopy(): Int = GpuSemaphore.awaitScanCopies(owner) {
+          assert(waiter.get(5, TimeUnit.SECONDS))
+          if (failed) throw error
+          42
+        }
+        if (failed) {
+          assert(intercept[InterruptedException](waitForCopy()) eq error)
+          assertAcquired(GpuSemaphore.tryAcquire(other))
+          GpuSemaphore.releaseIfNecessary(other)
+        } else {
+          assert(waitForCopy() == 42)
+          assertNotAcquired(1, GpuSemaphore.tryAcquire(other))
+        }
+        verify(owner, times(1)).addTaskCompletionListener[Unit](any())
+      } finally {
+        GpuSemaphore.releaseIfNecessary(owner)
+        thread.interrupt()
+        thread.join(5000)
+      }
     }
   }
 
