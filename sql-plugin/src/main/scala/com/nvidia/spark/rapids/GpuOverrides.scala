@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
 import org.apache.spark.sql.execution.datasources.{InsertIntoHadoopFsRelationCommand, SaveIntoDataSourceCommand}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
@@ -47,7 +48,8 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.execution.datasources.v2.csv.CSVScan
 import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.hive.rapids.GpuHiveOverrides
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids._
@@ -1327,17 +1329,293 @@ object GpuOverrideUtil extends Logging {
   }
 }
 
+/**
+ * Stateless initial AQE shuffle partition sizing inside SQLPlugin.
+ *
+ * Resizes leaf-wave `ENSURE_REQUIREMENTS` `ShuffleExchangeExec` nodes whose inputs come from
+ * `FileSourceScanExec` subtrees:
+ *  - Unary shuffle stages (e.g. map-side `HashAggregate` -> `ShuffleExchangeExec` -> final agg)
+ *    are sized independently from their scan subtree.
+ *  - Symmetric leaf-wave binary joins (`shuffleDepth(left) == 1 && shuffleDepth(right) == 1`)
+ *    resize both sides atomically to the same partition count.
+ *  - Staggered multi-wave joins leave their outer depth-1 exchange at the session default so
+ *    AQE `reOptimize` never inserts an extra re-shuffle, while still resizing inner leaf stages.
+ */
+private[rapids] object GpuAdaptiveInitialPartitions extends Logging {
+
+  private def hashCeiling(s: ShuffleExchangeExec): Option[Int] =
+    if (s.shuffleOrigin == ENSURE_REQUIREMENTS) {
+      s.outputPartitioning match {
+        case HashPartitioning(_, n) if n > 1 => Some(n)
+        case RangePartitioning(_, n) if n > 1 => Some(n)
+        case _ => None
+      }
+    } else {
+      None
+    }
+
+  private def copyWithPartitions(
+      s: ShuffleExchangeExec,
+      newCount: Int): Option[ShuffleExchangeExec] = {
+    val newPartOpt: Option[Partitioning] = s.outputPartitioning match {
+      case hp: HashPartitioning => Some(hp.copy(numPartitions = newCount))
+      case rp: RangePartitioning => Some(rp.copy(numPartitions = newCount))
+      case _ => None
+    }
+    newPartOpt.flatMap { newPart =>
+      if (s.productArity < 3) {
+        None
+      } else {
+        val newArgs = (0 until s.productArity).map {
+          case 0 => newPart
+          case i => s.productElement(i).asInstanceOf[AnyRef]
+        }.toArray
+        val copied = s.makeCopy(newArgs).asInstanceOf[ShuffleExchangeExec]
+        copied.copyTagsFrom(s)
+        if (copied.outputPartitioning == newPart) Some(copied) else None
+      }
+    }
+  }
+
+  private def shuffleDepth(node: SparkPlan): Int = node match {
+    case _: BroadcastExchangeExec | _: BroadcastQueryStageExec => 0
+    case s: ShuffleExchangeExec => 1 + shuffleDepth(s.child)
+    case _: ShuffleQueryStageExec | _: ReusedExchangeExec => 2
+    case other =>
+      if (other.children.isEmpty) 0 else other.children.map(shuffleDepth).max
+  }
+
+  private def estimateLeafStageBytes(
+      node: SparkPlan,
+      underMapAgg: Boolean): Option[BigInt] = node match {
+    case _: BroadcastExchangeExec | _: BroadcastQueryStageExec =>
+      Some(BigInt(0))
+    case _: ShuffleExchangeExec | _: ShuffleQueryStageExec | _: ReusedExchangeExec =>
+      None
+    case _: BaseAggregateExec =>
+      node.children.foldLeft(Option(BigInt(0))) { (acc, c) =>
+        for {
+          sum <- acc
+          sub <- estimateLeafStageBytes(c, underMapAgg = true)
+        } yield sum + sub
+      }
+    case scan: FileSourceScanExec =>
+      val full = scan.relation.dataSchema.defaultSize.max(1)
+      val projected = scan.requiredSchema.defaultSize.max(1).min(full)
+      val raw = scan.relation.sizeInBytes
+      if (raw <= 0L) {
+        None
+      } else {
+        val projBytes = (BigInt(raw) * projected + full - 1) / full
+        val weighted = if (underMapAgg) projBytes else projBytes * 2
+        Some(weighted)
+      }
+    case _: LocalTableScanExec =>
+      Some(BigInt(0))
+    case leaf: LeafExecNode if leaf.output.isEmpty =>
+      Some(BigInt(0))
+    case _: LeafExecNode =>
+      None
+    case other =>
+      other.children.foldLeft(Option(BigInt(0))) { (acc, c) =>
+        for {
+          sum <- acc
+          sub <- estimateLeafStageBytes(c, underMapAgg)
+        } yield sum + sub
+      }
+  }
+
+  /**
+   * Collects all `ShuffleExchangeExec` boundaries feeding directly into `node` without crossing
+   * another `ShuffleExchangeExec` or `BroadcastExchangeExec`, and tracks whether `node` contains
+   * any non-broadcast binary join/zip operator or any non-exchange leaf stream.
+   */
+  private final case class RegionInfo(
+      shuffles: Seq[ShuffleExchangeExec],
+      hasCoPartitionedJoin: Boolean,
+      hasUnshuffledLeaf: Boolean)
+
+  private def analyzeRegion(node: SparkPlan): RegionInfo = node match {
+    case _: BroadcastExchangeExec | _: BroadcastQueryStageExec =>
+      RegionInfo( Nil, hasCoPartitionedJoin = false, hasUnshuffledLeaf = false)
+    case s: ShuffleExchangeExec =>
+      RegionInfo(Seq(s), hasCoPartitionedJoin = false, hasUnshuffledLeaf = false)
+    case _: ShuffleQueryStageExec | _: ReusedExchangeExec =>
+      RegionInfo(Nil, hasCoPartitionedJoin = false, hasUnshuffledLeaf = true)
+    case b: BroadcastHashJoinExec =>
+      // Only the streamed side propagates partitioning; the broadcast side is a BroadcastExchange.
+      val childInfos = b.children.map(analyzeRegion)
+      RegionInfo(
+        childInfos.flatMap(_.shuffles),
+        childInfos.exists(_.hasCoPartitionedJoin),
+        childInfos.exists(_.hasUnshuffledLeaf))
+    case b: BroadcastNestedLoopJoinExec =>
+      val childInfos = b.children.map(analyzeRegion)
+      RegionInfo(
+        childInfos.flatMap(_.shuffles),
+        childInfos.exists(_.hasCoPartitionedJoin),
+        childInfos.exists(_.hasUnshuffledLeaf))
+    case join: BinaryExecNode =>
+      val l = analyzeRegion(join.left)
+      val r = analyzeRegion(join.right)
+      RegionInfo(
+        l.shuffles ++ r.shuffles,
+        hasCoPartitionedJoin = true,
+        hasUnshuffledLeaf = l.hasUnshuffledLeaf || r.hasUnshuffledLeaf)
+    case leaf: LeafExecNode =>
+      RegionInfo(Nil, hasCoPartitionedJoin = false, hasUnshuffledLeaf = leaf.output.nonEmpty)
+    case other =>
+      val infos = other.children.map(analyzeRegion)
+      RegionInfo(
+        infos.flatMap(_.shuffles),
+        infos.exists(_.hasCoPartitionedJoin),
+        infos.exists(_.hasUnshuffledLeaf))
+  }
+
+  private def replaceRegionShuffles(
+      node: SparkPlan,
+      replacements: Map[Int, ShuffleExchangeExec],
+      recurseChild: SparkPlan => SparkPlan): SparkPlan = node match {
+    case _: BroadcastExchangeExec | _: BroadcastQueryStageExec =>
+      node
+    case s: ShuffleExchangeExec =>
+      val newChild = recurseChild(s.child)
+      val updatedSelf = replacements.getOrElse(System.identityHashCode(s), s)
+      if (newChild eq s.child) {
+        updatedSelf
+      } else {
+        updatedSelf.withNewChildren(Seq(newChild)).asInstanceOf[ShuffleExchangeExec]
+      }
+    case other =>
+      other.withNewChildren(
+        other.children.map(replaceRegionShuffles(_, replacements, recurseChild)))
+  }
+
+  private[rapids] def chooseInitialPartitions(
+      shuffleBytes: BigInt,
+      ceiling: Int,
+      cpuSlots: Long,
+      gpuSlots: Long,
+      targetBatchBytes: Long): Int = {
+    if (shuffleBytes <= 0 || targetBatchBytes <= 0 || cpuSlots <= 0 || gpuSlots <= 0) {
+      ceiling
+    } else {
+      val waves = BigInt(cpuSlots).max(BigInt(gpuSlots) * 2)
+      if (waves >= ceiling) {
+        ceiling
+      } else {
+        val needed = waves.max((shuffleBytes + targetBatchBytes - 1) / targetBatchBytes)
+        if (needed <= (BigInt(ceiling) * 3) / 4) {
+          needed.toInt
+        } else {
+          ceiling
+        }
+      }
+    }
+  }
+
+  def applyIfEnabled(sparkSession: SparkSession, sparkPlan: SparkPlan): SparkPlan = {
+    val sqlConf = sparkPlan.conf
+    if (sparkSession == null ||
+        !RapidsConf.ADAPTIVE_INITIAL_PARTITIONS.get(sqlConf) ||
+        !sqlConf.adaptiveExecutionEnabled ||
+        !sqlConf.coalesceShufflePartitionsEnabled ||
+        !RapidsConf.SQL_ENABLED.get(sqlConf)) {
+      sparkPlan
+    } else {
+      try {
+        val sc = sparkSession.sparkContext
+        val scConf = sc.getConf
+        val coresPerExec = scConf.getInt("spark.executor.cores", 1).max(1)
+        val taskCpus = scConf.getInt("spark.task.cpus", 1).max(1)
+        val slotsPerExec = (coresPerExec / taskCpus).max(1)
+        val defaultPar = sc.defaultParallelism.max(1)
+        val numExecs = scConf.getInt("spark.executor.instances", 0) match {
+          case n if n > 0 => n.toLong
+          case _ => ((defaultPar + slotsPerExec - 1) / slotsPerExec).max(1).toLong
+        }
+        val cpuSlots = (numExecs * slotsPerExec).max(defaultPar.toLong)
+        val gpuPerExec = RapidsConf.CONCURRENT_GPU_TASKS.get(sqlConf)
+          .map(_.intValue()).getOrElse(2).max(2)
+        val gpuSlots = numExecs * gpuPerExec
+        val batchBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf)
+
+        def rewriteRegion(regionRoot: SparkPlan): SparkPlan = {
+          val info = analyzeRegion(regionRoot)
+          val shuffles = info.shuffles
+          val replacements: Map[Int, ShuffleExchangeExec] = if (shuffles.isEmpty) {
+            Map.empty
+          } else if (!info.hasCoPartitionedJoin) {
+            // No co-partitioned binary join in this region: each leaf-wave shuffle is independent.
+            shuffles.flatMap { s =>
+              if (shuffleDepth(s.child) == 0) {
+                for {
+                  ceiling <- hashCeiling(s)
+                  bytes <- estimateLeafStageBytes(s.child, underMapAgg = false)
+                  chosen = chooseInitialPartitions(bytes, ceiling, cpuSlots, gpuSlots, batchBytes)
+                  if chosen < ceiling
+                  copied <- copyWithPartitions(s, chosen)
+                } yield System.identityHashCode(s) -> copied
+              } else {
+                None
+              }
+            }.toMap
+          } else if (!info.hasUnshuffledLeaf &&
+              shuffles.length >= 2 &&
+              shuffles.forall(s => shuffleDepth(s.child) == 0)) {
+            // Co-partitioned join bush: resize ALL boundary shuffles atomically to the same count
+            // only if every boundary shuffle is a Wave-1 leaf stage with identical ceiling.
+            val ceilings = shuffles.flatMap(hashCeiling)
+            val sizes = shuffles.flatMap(s => estimateLeafStageBytes(s.child, underMapAgg = false))
+            if (ceilings.length == shuffles.length &&
+                sizes.length == shuffles.length &&
+                ceilings.distinct.length == 1) {
+              val ceiling = ceilings.head
+              val bushBytes = sizes.max * 2
+              val chosen = chooseInitialPartitions(
+                bushBytes, ceiling, cpuSlots, gpuSlots, batchBytes)
+              if (chosen < ceiling) {
+                val copiedAll = shuffles.flatMap { s =>
+                  copyWithPartitions(s, chosen).map(System.identityHashCode(s) -> _)
+                }
+                if (copiedAll.length == shuffles.length) copiedAll.toMap else Map.empty
+              } else {
+                Map.empty
+              }
+            } else {
+              Map.empty
+            }
+          } else {
+            // Staggered or partially materialized join bush: leave all boundary shuffles at ceiling
+            // and only optimize sub-regions strictly below each shuffle boundary.
+            Map.empty
+          }
+
+          replaceRegionShuffles(regionRoot, replacements, rewriteRegion)
+        }
+
+        rewriteRegion(sparkPlan)
+      } catch {
+        case NonFatal(e) =>
+          logDebug(s"Skipped adaptive initial shuffle partition sizing: ${e.getMessage}")
+          sparkPlan
+      }
+    }
+  }
+}
+
 /** Tag the initial plan when AQE is enabled */
 case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
     extends Rule[SparkPlan] with Logging {
   override def apply(sparkPlan: SparkPlan): SparkPlan =
       GpuOverrideUtil.withActiveSession(sparkSession) {
+    val preparedPlan = GpuAdaptiveInitialPartitions.applyIfEnabled(sparkSession, sparkPlan)
     // Exposing a bare exchange at the root is only valid while AQE is preparing a
     // query stage. Tag the exchanges seen in this rule so transition cleanup can
     // distinguish that path from final adaptive plan execution. The tag marks query-stage
     // roots, not GPU decisions, so apply it before `tryOverride` takes its fallback clone:
     // a suppressed planning failure must not drop it.
-    GpuTransitionOverrides.tagAqeQueryStageExchanges(sparkPlan)
+    GpuTransitionOverrides.tagAqeQueryStageExchanges(preparedPlan)
     GpuOverrideUtil.tryOverride { plan =>
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
@@ -1345,7 +1623,7 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
       DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
       // return the original plan which is now modified as a side-effect of invoking GpuOverrides
       plan
-    }(sparkPlan)
+    }(preparedPlan)
   }
 }
 

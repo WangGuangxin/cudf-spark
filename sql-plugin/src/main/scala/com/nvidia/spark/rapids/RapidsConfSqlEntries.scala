@@ -61,6 +61,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(true)
 
+  val ADAPTIVE_INITIAL_PARTITIONS = conf("spark.cudf.sql.experimental.adaptiveInitialPartitions")
+    .doc("Statelessly size AQE initial shuffle partitions inside SQLPlugin per exchange region.")
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val RANGE_PARTITIONING_SAMPLE_KEYS_ONLY =
     conf("spark.cudf.sql.rangePartitioning.sampleKeysOnly")
       .doc("When enabled, range partitioning collects range boundaries from only the columns " +
