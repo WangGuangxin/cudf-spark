@@ -514,6 +514,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(false)
 
+  val ADAPTIVE_SCAN_SPLIT = conf("spark.cudf.sql.experimental.adaptiveScanSplit")
+    .doc("Statelessly scale Parquet scan maxSplitBytes by column projection ratio.")
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val PARQUET_READER_TYPE = conf("spark.cudf.sql.format.parquet.reader.type")
     .doc("Sets the Parquet reader type. We support different types that are optimized for " +
       "different environments. The original Spark style reader can be selected by setting this " +

@@ -587,14 +587,46 @@ case class GpuFileSourceScanExec(
    *                 not using the small file optimization.
    * @param fsRelation [[HadoopFsRelation]] associated with the read.
    */
+  private def adaptiveParquetSplitBytes(
+      fsRelation: HadoopFsRelation,
+      listedBytes: Long,
+      sparkSplitBytes: Long): Long = {
+    val sqlConf = fsRelation.sparkSession.sessionState.conf
+    val minAutoConfigBytes = 64L * 1024 * 1024
+    if (!RapidsConf.ADAPTIVE_SCAN_SPLIT.get(sqlConf) ||
+        !relation.fileFormat.isInstanceOf[GpuReadParquetFileFormat] ||
+        isPerFileReadEnabled ||
+        queryUsesInputFile ||
+        queryUsesInputFileName ||
+        listedBytes <= 0L ||
+        sqlConf.filesMaxPartitionBytes < minAutoConfigBytes) {
+      sparkSplitBytes
+    } else {
+      val minWaves = (ScanSplitHeuristic.minPartitionNum(fsRelation.sparkSession) * 2L).max(32L)
+      GpuFileSourceScanExec.chooseParquetSplitBytes(
+        listedBytes,
+        sparkSplitBytes,
+        minWaves,
+        relation.dataSchema.defaultSize,
+        requiredSchema.defaultSize,
+        rapidsConf.gpuTargetBatchSizeBytes)
+    }
+  }
+
   private def createNonBucketedReadRDD(
       readFile: Option[(PartitionedFile) => Iterator[InternalRow]],
       fsRelation: HadoopFsRelation): RDD[InternalRow] = {
     val partitions = StaticPartitionShims.getPartitions(this).getOrElse {
       val openCostInBytes = fsRelation.sparkSession.sessionState.conf.filesOpenCostInBytes
-      val maxSplitBytes = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
-        dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
-        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
+      val listedBytes = dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum
+      val sparkSplitBytes =
+        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions)
+      val maxSplitBytes = if (ScanSplitHeuristic.instance.isEnabled) {
+        ScanSplitHeuristic.learnedFileSplit(
+          historyKey, fsRelation.sparkSession, listedBytes, sparkSplitBytes)
+      } else {
+        adaptiveParquetSplitBytes(fsRelation, listedBytes, sparkSplitBytes)
+      }
       logInfo(s"Planning scan with bin packing, max size: $maxSplitBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
 
@@ -727,6 +759,27 @@ case class GpuFileSourceScanExec(
 }
 
 object GpuFileSourceScanExec {
+  private[rapids] def chooseParquetSplitBytes(
+      listedBytes: Long,
+      sparkSplitBytes: Long,
+      minWaves: Long,
+      fullSchemaWidth: Int,
+      requiredSchemaWidth: Int,
+      targetBatchBytes: Long): Long = {
+    val safeWaves = minWaves.max(1L)
+    val parallelismCap = listedBytes / safeWaves
+    if (listedBytes <= 0L || parallelismCap <= sparkSplitBytes) {
+      sparkSplitBytes
+    } else {
+      val fullWidth = fullSchemaWidth.max(1)
+      val reqWidth = requiredSchemaWidth.max(1).min(fullWidth)
+      val projRatio = (reqWidth.toDouble / fullWidth.toDouble).max(0.0625)
+      val halfTarget = (targetBatchBytes / 2L).max(sparkSplitBytes)
+      val gpuSplitTarget = ((targetBatchBytes / 4L).toDouble / projRatio).toLong.min(halfTarget)
+      sparkSplitBytes.max(parallelismCap.min(gpuSplitTarget))
+    }
+  }
+
   def tagSupport(meta: SparkPlanMeta[FileSourceScanExec]): Unit = {
     val cls = meta.wrapped.relation.fileFormat.getClass
     if (ExternalSource.isSupportedFormat(cls)) {
