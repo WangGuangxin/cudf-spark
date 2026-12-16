@@ -16,7 +16,7 @@
 
 package org.apache.spark.shuffle.sort.io
 
-import java.io.{File, IOException, OutputStream}
+import java.io.{BufferedOutputStream, File, IOException, OutputStream}
 import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.util.Optional
@@ -56,6 +56,31 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private val initialBufferSize = rapidsConf.partialFileBufferInitialSize
   private val maxBufferSize = rapidsConf.partialFileBufferMaxSize
   private val memoryThreshold = rapidsConf.partialFileBufferMemoryThreshold
+
+  // Partition streams keep their own codec and length. Buffer only their encoded bytes,
+  // across close() boundaries, so a run of tiny reducers needs just one physical write.
+  // BufferedOutputStream passes writes >= the group size straight through.
+  private val groupBytes = 64 * 1024
+  private val grouped = rapidsConf.get(RapidsConf.GROUPED_SHUFFLE_IO)
+  private var group: BufferedOutputStream = _
+
+  private def groupStream: BufferedOutputStream = {
+    val handle = currentPartialFileHandle()
+    if (group == null) {
+      group = new BufferedOutputStream(new OutputStream {
+        override def write(b: Int): Unit = handle.write(b)
+        override def write(b: Array[Byte], off: Int, len: Int): Unit = handle.write(b, off, len)
+      }, groupBytes)
+    }
+    group
+  }
+
+  private def flushGroup(): Unit = {
+    if (group != null) {
+      group.flush()
+      group = null
+    }
+  }
 
   // Read Spark's shuffle sync configuration to maintain compatibility
   private val syncWrites = sparkConf.get("spark.shuffle.sync", "false").toBoolean
@@ -205,6 +230,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
 
     try {
       // Finish write phase to enable spilling and finalize data
+      flushGroup()
       handleOpt.foreach { handle =>
         handle.finishWrite()
 
@@ -301,6 +327,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
    * Finish write phase to finalize data (called before extraction).
    */
   def finishWritePhase(): Unit = {
+    flushGroup()
     partialFileHandle.foreach(_.finishWrite())
   }
 
@@ -342,13 +369,14 @@ class RapidsLocalDiskShuffleMapOutputWriter(
 
     override def write(b: Int): Unit = {
       verifyNotClosed()
-      currentPartialFileHandle().write(b)
+      if (grouped) groupStream.write(b) else currentPartialFileHandle().write(b)
       count += 1
     }
 
     override def write(buf: Array[Byte], pos: Int, length: Int): Unit = {
       verifyNotClosed()
-      currentPartialFileHandle().write(buf, pos, length)
+      if (grouped) groupStream.write(buf, pos, length)
+      else currentPartialFileHandle().write(buf, pos, length)
       count += length
     }
 
@@ -387,7 +415,8 @@ class RapidsLocalDiskShuffleMapOutputWriter(
         val remaining = src.remaining()
         val temp = new Array[Byte](remaining)
         src.get(temp)
-        currentPartialFileHandle().write(temp, 0, remaining)
+        if (grouped) groupStream.write(temp, 0, remaining)
+        else currentPartialFileHandle().write(temp, 0, remaining)
         count += remaining
         remaining
       }

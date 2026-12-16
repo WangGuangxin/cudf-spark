@@ -47,7 +47,7 @@ import org.apache.spark.shuffle.api._
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.shuffle.sort.io.{RapidsLocalDiskShuffleDataIO, RapidsLocalDiskShuffleMapOutputWriter}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.{METRIC_DATA_READ_SIZE, METRIC_DATA_SIZE, METRIC_SHUFFLE_DESERIALIZATION_TIME, METRIC_SHUFFLE_READ_TIME, METRIC_THREADED_READER_DESER_WAIT_TIME, METRIC_THREADED_READER_IO_WAIT_TIME, METRIC_THREADED_READER_LIMITER_ACQUIRE_COUNT, METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT, METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT, METRIC_THREADED_WRITER_INPUT_FETCH_TIME, METRIC_THREADED_WRITER_LIMITER_WAIT_TIME, METRIC_THREADED_WRITER_SERIALIZATION_WAIT_TIME}
+import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.{METRIC_DATA_READ_SIZE, METRIC_DATA_SIZE, METRIC_SHUFFLE_DESERIALIZATION_TIME, METRIC_SHUFFLE_READ_TIME, METRIC_THREADED_READER_DESER_WAIT_TIME, METRIC_THREADED_READER_IO_WAIT_TIME, METRIC_THREADED_READER_LIMITER_ACQUIRE_COUNT, METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT, METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT, METRIC_THREADED_WRITER_INPUT_FETCH_TIME, METRIC_THREADED_WRITER_LIMITER_WAIT_TIME, METRIC_THREADED_WRITER_SERIALIZATION_WAIT_TIME, METRIC_THREADED_WRITER_SHARED_STREAMS}
 import org.apache.spark.sql.rapids.shims.{GpuShuffleBlockResolver, RapidsShuffleThreadedReader, RapidsShuffleThreadedWriter}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.{RapidsShuffleBlockFetcherIterator, _}
@@ -332,18 +332,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       partitionLengths: Array[Long],
       mapOutputWriter: ShuffleMapOutputWriter)
 
-  /**
-   * Represents a single compressed record ready to be written to disk.
-   * Each record has its own independent buffer, avoiding the 2GB limit issue
-   * that occurs when multiple records share a single buffer.
-   *
-   * @param buffer The compressed data buffer (owned by this record, closed after writing)
-   * @param compressedSize The actual size of compressed data in buffer
-   * @param quotaToRelease The quota to release after writing to disk
-   */
+  private val sharedStreams = handle.metrics.get(METRIC_THREADED_WRITER_SHARED_STREAMS)
+
+  // A future owns its encoded range and its own limiter quota, even in a shared buffer.
   private case class CompressedRecord(
-    buffer: OpenByteArrayOutputStream,
-    compressedSize: Long,
+    slice: ShuffleWriteSlice,
     quotaToRelease: AtomicLong)
 
   /**
@@ -478,13 +471,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     private def writeRecord(queue: ConcurrentLinkedQueue[Future[CompressedRecord]]): Unit = {
       var record: CompressedRecord = null
-      var buffer: OpenByteArrayOutputStream = null
       try {
         record = queue.peek().get()
-        buffer = record.buffer
-        if (record.compressedSize > 0) {
-          outputStream.write(buffer.getBuf, 0, record.compressedSize.toInt)
-        }
+        record.slice.writeTo(outputStream)
         queue.poll()
       } finally {
         if (record != null) {
@@ -492,9 +481,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
           if (toRelease > 0) {
             limiter.release(toRelease)
           }
-        }
-        if (buffer != null) {
-          buffer.close()
         }
       }
     }
@@ -544,13 +530,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    * In multi-batch mode, each GPU batch gets its own BatchState with independent buffers,
    * futures, and a cooperative merger. This enables pipeline parallelism where:
    * - Main thread: processes records and queues compression tasks (non-blocking)
-   * - Writer threads: execute compression tasks in parallel (each record gets its own buffer)
+   * - Writer threads: compress concurrently, optionally sharing a buffer within a bounded group
    * - Merger steps: write ready partitions sequentially and yield while waiting for work
    *
-   * Key design: Each record uses an INDEPENDENT buffer to avoid the 2GB array limit.
-   * When a partition has many records, instead of accumulating in one giant buffer,
-   * each record's compressed data is in its own small buffer that gets written and
-   * released immediately by a merger step.
+   * Large records use independent buffers. Small records in the same dispatch can share
+   * storage, with separate codec frames, offsets and lengths for each partition.
    *
    * The merger writes partitions in order (0, 1, 2, ...) because Spark's
    * ShuffleMapOutputWriter requires sequential partition writes.
@@ -726,6 +710,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     val totalCompressedSize = new AtomicLong(0L)
     var waitTimeOnLimiterNs: Long = 0L
     var inputFetchTimeNs: Long = 0L
+    val groups = if (new RapidsConf(sparkConf).get(RapidsConf.GROUPED_SHUFFLE_IO)) {
+      Some(new ShuffleCompressionGroups(work =>
+        RapidsShuffleInternalManagerBase.queueWriteTask(work)))
+    } else {
+      None
+    }
 
     // Multi-batch tracking
     val batchStates = new ArrayBuffer[BatchState]()
@@ -815,7 +805,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         // (done() fires for a cancelled-before-start task and cb is never closed) and
         // double-close (done() and call() both try to close cb in the race window).
         val cbOwner = new AtomicBoolean(false)
-        val compressionTask = new FutureTask[CompressedRecord](new Callable[CompressedRecord] {
+        def compressionTask(container: ShuffleWriteContainer): FutureTask[CompressedRecord] =
+            new FutureTask[CompressedRecord](new Callable[CompressedRecord] {
           override def call(): CompressedRecord = {
             if (!cbOwner.compareAndSet(false, true)) {
               // done() already closed cb and released quota; bail out.
@@ -825,23 +816,25 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             }
             try {
               withResource(cb) { _ =>
-                // Create a new buffer for this record.
-                // The buffer is closed by the merger thread after writing to disk.
-                val buffer = new OpenByteArrayOutputStream()
-
-                // Serialize + compress + encryption to memory buffer
-                val compressedOutputStream = blockManager.serializerManager.wrapStream(
-                  ShuffleBlockId(shuffleId, mapId, reducePartitionId), buffer)
-
-                val serializationStream = serializerInstance.serializeStream(
-                  compressedOutputStream)
-                withResource(serializationStream) { serializer =>
-                  serializer.writeKey(key.asInstanceOf[Any])
-                  serializer.writeValue(value.asInstanceOf[Any])
+                val block = ShuffleBlockId(shuffleId, mapId, reducePartitionId)
+                val slice = if (container != null && container.enabled &&
+                    dep.serializer.isInstanceOf[GpuColumnarBatchSerializer]) {
+                  val reuse = container.hasStream
+                  val result = container.append(serializerInstance,
+                    out => blockManager.serializerManager.wrapStream(block, out), key, value)
+                  if (reuse) sharedStreams.foreach(_ += 1)
+                  result
+                } else {
+                  withResource(new OpenByteArrayOutputStream()) { buffer =>
+                    val out = blockManager.serializerManager.wrapStream(block, buffer)
+                    withResource(serializerInstance.serializeStream(out)) { writer =>
+                      writer.writeKey(key)
+                      writer.writeValue(value)
+                    }
+                    ShuffleWriteSlice(buffer.getBuf, 0, buffer.getCount)
+                  }
                 }
-
-                // Track total written data size (compressed size)
-                val compressedSize = buffer.getCount.toLong
+                val compressedSize = slice.length.toLong
                 totalCompressedSize.addAndGet(compressedSize)
 
                 // Release excess quota immediately after compression.
@@ -860,7 +853,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
                 // Return CompressedRecord carrying quotaToRelease so writeRecord can use
                 // getAndSet(0) to release the remainder — or skip if done() claimed it.
-                CompressedRecord(buffer, compressedSize, quotaToRelease)
+                CompressedRecord(slice, quotaToRelease)
               }
             } catch {
               case e: InterruptedException =>
@@ -905,7 +898,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             }
           }
         }
-        val future = RapidsShuffleInternalManagerBase.queueWriteTask(compressionTask)
+        val future = groups match {
+          case Some(queue) => queue.submit(recordSize)(compressionTask)
+          case None => RapidsShuffleInternalManagerBase.queueWriteTask(compressionTask(null))
+        }
 
         currentBatch.maxPartitionIdQueued.synchronized {
           recordQueue.add(future)
@@ -977,14 +973,13 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
           activeBatches.remove(batch.batchId)
         }
 
-        // Cancel pending futures and close their buffers
+        // Cancel pending futures and drop references to their encoded slices
         batch.partitionRecords.values().asScala.foreach { recordQueue =>
           var future = recordQueue.poll()
           while (future != null) {
             future.cancel(true)
             // If future completed normally (merger never processed it), release the
-            // remaining quota and close the buffer. Quota release comes first so that a
-            // buffer close failure does not leave the limiter stranded.
+            // remaining quota. The encoded slices contain only heap arrays.
             // Cancelled futures are handled by done().
             if (future.isDone && !future.isCancelled) {
               try {
@@ -993,7 +988,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                 if (toRelease > 0) {
                   limiter.release(toRelease)
                 }
-                try { record.buffer.close() } catch { case _: Exception => }
               } catch {
                 case _: Exception => // future.get() threw (e.g. failed compression task)
               }

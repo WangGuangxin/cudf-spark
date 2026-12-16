@@ -57,6 +57,17 @@ class MultithreadedShuffleBufferCatalogSuite
       pause: () => Unit,
       finish: () => Unit)
 
+  test("group only contiguous segments of the same file within the byte limit") {
+    val a = createMockHandle()
+    val b = createMockHandle()
+    val segments = Seq(PartitionSegment(a, 0, 2), PartitionSegment(a, 2, 4),
+      PartitionSegment(a, 8, 2), PartitionSegment(b, 10, Int.MaxValue),
+      PartitionSegment(b, 10L + Int.MaxValue, 1), PartitionSegment(a, 10, 3))
+    assert(MapOutputSegments.groupedRanges(segments) ==
+      (PartitionSegment(a, 0, 6) +: segments.drop(2)))
+    assert(MapOutputSegments.groupedRanges(Seq.empty).isEmpty)
+  }
+
   test("registered shuffles should be active") {
     val catalog = new MultithreadedShuffleBufferCatalog()
     assertResult(false)(catalog.hasActiveShuffle(123))

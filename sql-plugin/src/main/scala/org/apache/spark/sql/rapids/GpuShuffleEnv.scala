@@ -145,7 +145,8 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
             "Without off-heap memory limits, shuffle buffers could grow unbounded and cause OOM. " +
             "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
         } else {
-          multithreadedCatalog = new MultithreadedShuffleBufferCatalog()
+          multithreadedCatalog = new MultithreadedShuffleBufferCatalog(
+            rapidsConf.get(RapidsConf.GROUPED_SHUFFLE_IO))
           logInfo("MultithreadedShuffleBufferCatalog enabled (ESS disabled, off-heap limits on)")
         }
       }

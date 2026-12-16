@@ -386,6 +386,7 @@ object GpuShuffleExchangeExecBase {
     "rapidsThreadedWriterSerializationWaitTime"
   val METRIC_DESC_THREADED_WRITER_SERIALIZATION_WAIT_TIME =
     "threaded writer serialization wait time"
+  val METRIC_THREADED_WRITER_SHARED_STREAMS = "rapidsThreadedWriterSharedStreams"
   val METRIC_THREADED_WRITER_INPUT_FETCH_TIME = "rapidsThreadedWriterInputFetchTime"
   val METRIC_DESC_THREADED_WRITER_INPUT_FETCH_TIME =
     "threaded writer input fetch time (records.hasNext/next)"
@@ -434,6 +435,8 @@ object GpuShuffleExchangeExecBase {
     METRIC_THREADED_WRITER_SERIALIZATION_WAIT_TIME ->
         gpu.createNanoTimingMetric(DEBUG_LEVEL,
           METRIC_DESC_THREADED_WRITER_SERIALIZATION_WAIT_TIME),
+    METRIC_THREADED_WRITER_SHARED_STREAMS ->
+      gpu.createMetric(MODERATE_LEVEL, "threaded shuffle serializer reuses"),
     METRIC_THREADED_WRITER_INPUT_FETCH_TIME ->
         gpu.createNanoTimingMetric(DEBUG_LEVEL,
           METRIC_DESC_THREADED_WRITER_INPUT_FETCH_TIME),

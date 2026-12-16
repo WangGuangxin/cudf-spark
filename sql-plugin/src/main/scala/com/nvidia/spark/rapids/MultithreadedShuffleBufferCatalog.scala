@@ -21,6 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.util.HashSet
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
@@ -162,6 +163,30 @@ final class MapOutputSegments private (
 }
 
 object MapOutputSegments {
+  // A batch fetch already owns this reducer range. Only collapse adjacent extents of the
+  // same partial file in wire order. Never span a hole or reorder interleaved partial files.
+  private[rapids] def groupedRanges(segments: Seq[PartitionSegment]): Seq[PartitionSegment] = {
+    if (segments.size < 2) {
+      segments
+    } else {
+      val out = new ArrayBuffer[PartitionSegment]()
+      var current = segments.head
+      var length = current.length
+      segments.iterator.drop(1).foreach { next =>
+        if ((current.handle eq next.handle) && current.offset + length == next.offset &&
+            length <= Int.MaxValue - next.length) {
+          length += next.length
+        } else {
+          out += current.copy(length = length)
+          current = next
+          length = next.length
+        }
+      }
+      out += current.copy(length = length)
+      out.toSeq
+    }
+  }
+
   /** Collects the segments of one map task's output. Not thread-safe. */
   final class Builder {
     // Indexed by reduce id, null where a reduce id has no segment, so build() needs no sort.
@@ -270,7 +295,10 @@ private[rapids] final class ShuffleState {
  * (MEMORY_WITH_SPILL mode) or stored directly on disk (ONLY_FILE mode) depending
  * on memory pressure - both modes work with this skip-merge design.
  */
-class MultithreadedShuffleBufferCatalog extends Logging {
+class MultithreadedShuffleBufferCatalog(groupedIO: Boolean) extends Logging {
+  def this() = this(false)
+
+  private val reportedGroup = new AtomicBoolean()
 
   /** Registered shuffles. unregisterShuffle detaches a registration whole. */
   private val shuffles = new ConcurrentHashMap[Int, ShuffleState]()
@@ -402,7 +430,12 @@ class MultithreadedShuffleBufferCatalog extends Logging {
         MultithreadedShuffleBufferCatalog.missingDataMessage(blockId))
     }
 
-    new MultiBatchManagedBuffer(segments, blockId)
+    val ranges = if (groupedIO) MapOutputSegments.groupedRanges(segments) else segments
+    if (groupedIO && !reportedGroup.get() && ranges.size < segments.size &&
+        reportedGroup.compareAndSet(false, true)) {
+      logInfo(s"Grouped shuffle fetch reduced ${segments.size} segments to ${ranges.size} ranges")
+    }
+    new MultiBatchManagedBuffer(ranges, blockId)
   }
 
   private def mapOutput(shuffleId: Int, mapId: Long): MapOutputSegments = {

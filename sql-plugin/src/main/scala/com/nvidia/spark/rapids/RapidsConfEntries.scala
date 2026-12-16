@@ -416,6 +416,13 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(128 * 1024 * 1024)
 
+  val GROUPED_SHUFFLE_IO = conf("spark.cudf.shuffle.experimental.groupedIO")
+    .doc("Group adjacent physical writes and batch fetch ranges in multithreaded shuffle.")
+    .startupOnly()
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val SHUFFLE_MULTITHREADED_WRITER_THREADS =
     conf("spark.cudf.shuffle.multiThreaded.writer.threads")
       .doc("The number of threads to use for writing shuffle blocks per executor in the " +
