@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -50,6 +50,25 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
   // time, therefore we are not concerned with the insertion/removal time complexity.
   private val waitingQueue: PriorityQueue[ThreadInfo] =
     new PriorityQueue[ThreadInfo](priorityComp)
+
+  // Advisory only. Never queue behind demand work just to decide whether to speculate.
+  private[rapids] def spareSlots(permits: Long): Long = {
+    if (!lock.tryLock()) {
+      0L
+    } else {
+      try {
+        if (!waitingQueue.isEmpty) {
+          0L
+        } else {
+          val available = (maxPermits - occupiedSlots) / permits
+          if (maxConcurrentGpuTasksLimit <= 0) available
+          else available.min(maxConcurrentGpuTasksLimit - currentConcurrentGpuTasksNum)
+        }
+      } finally {
+        lock.unlock()
+      }
+    }
+  }
 
   def tryAcquire(numPermits: Long,
                  priority: T,

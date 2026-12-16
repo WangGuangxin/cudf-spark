@@ -181,7 +181,7 @@ class GpuStageMemoryEstimator(val stageId: Int,
 }
 
 object GpuSemaphore {
-  // DO NOT ACCESS DIRECTLY!  Use `getInstance` instead.
+  // Use getInstance for all operations except monitoring an already initialized semaphore.
   @volatile private var instance: GpuSemaphore = _
 
   private def getInstance: GpuSemaphore = {
@@ -216,16 +216,52 @@ object GpuSemaphore {
     getInstance.lastSemAcqAndRelTime(context)
   }
 
+  // Nested materialization (e.g. adding partition columns) may acquire the GPU again.
+  // Only the worker holding this independent permit can reuse it, never the task thread.
+  private val scanPermit = new ThreadLocal[TaskContext]()
+
+  private def withScanOwner(tc: TaskContext)(body: => Unit): Unit = {
+    scanPermit.set(tc)
+    try body finally scanPermit.remove()
+  }
+
+  // Background decode cannot borrow its owner's permit. The task may release the
+  // permit or be executing a downstream GPU operator at the same time.
+  private[rapids] def tryWithScanPermit(body: => Unit): Unit =
+    getInstance.tryWithScanPermit(withScanOwner(TaskContext.get())(body))
+
+  // A producer must never wait on a worker while it owns a GPU permit. Restrict
+  // handoff to the first GPU operation of a task, including on reused executor threads.
+  private[rapids] def beforeFirstAcquire(tc: TaskContext): Boolean =
+    tc != null && !getInstance.tasks.containsKey(tc.taskAttemptId())
+
+  private[rapids] def withScanGroupPermit(tc: TaskContext)(body: => Unit): Unit = {
+    val semaphore = getInstance.semaphore
+    val taskId = tc.taskAttemptId()
+    val permits = memToPermitsWithMax(computeDefaultMemory(SQLConf.get))
+    // This is demand work. Compete at the submitting task's priority without
+    // transferring or releasing any of its downstream permits.
+    val used = GpuTaskMetrics.get.semWaitTime {
+      semaphore.acquire(() => permits, () => false, TaskPriority.getTaskPriority(taskId), taskId)
+    }
+    try withScanOwner(tc)(body) finally semaphore.release(used)
+  }
+
+  private[rapids] def scanWindow(): ScanReadWindow = {
+    val permits = memToPermitsWithMax(computeDefaultMemory(SQLConf.get))
+    getInstance.scanWindow(permits)
+  }
+
   /**
    * A thread may try to acquire the semaphore without blocking on it. NOTE: A task completion
    * listener will automatically be installed to ensure the semaphore is always released by the
    * time the task completes.
    */
   def tryAcquire(context: TaskContext): TryAcquireResult = {
-    if (context != null) {
+    if (context != null && (context ne scanPermit.get())) {
       getInstance.tryAcquire(context)
     } else {
-      // For unit tests that might try with no context
+      // No context (unit tests), or this worker already owns the permit.
       SemaphoreAcquired
     }
   }
@@ -238,7 +274,7 @@ object GpuSemaphore {
    *       the semaphore is always released by the time the task completes.
    */
   def acquireIfNecessary(context: TaskContext): Unit = {
-    if (context != null) {
+    if (context != null && (context ne scanPermit.get())) {
       getInstance.acquireIfNecessary(context)
     }
   }
@@ -247,7 +283,7 @@ object GpuSemaphore {
    * Tasks must call this when they are finished using the GPU.
    */
   def releaseIfNecessary(context: TaskContext): Unit = {
-    if (context != null) {
+    if (context != null && (context ne scanPermit.get())) {
       getInstance.releaseIfNecessary(context)
     }
   }
@@ -514,10 +550,26 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
 
   type GpuBackingSemaphore = PrioritySemaphore[Long]
   private val semaphore = new GpuBackingSemaphore(computeMaxPermits(), maxConcurrentGpuTasksLimit)
+
+  def tryWithScanPermit(body: => Unit): Unit = {
+    val permits = memToPermitsWithMax(computeDefaultMemory(SQLConf.get))
+    // Lowest priority, including the task-id tie breaker. Never pass a queued task.
+    if (semaphore.tryAcquire(permits, Long.MinValue, () => false, Long.MaxValue)) {
+      try body finally semaphore.release(permits)
+    }
+  }
+
   // A map of taskAttemptId => semaphoreTaskInfo.
   // This map keeps track of all tasks that are both active on the GPU and blocked waiting
   // on the GPU.
   private val tasks = new ConcurrentHashMap[Long, SemaphoreTaskInfo]
+
+  def scanWindow(permits: Long): ScanReadWindow = {
+    val slots = semaphore.maxPermits / permits
+    val limit = if (maxConcurrentGpuTasksLimit > 0) slots.min(maxConcurrentGpuTasksLimit) else slots
+    new ScanReadWindow(limit, () => semaphore.spareSlots(permits), () => tasks.size(),
+      TaskRegistryTracker.registeredTaskCount)
+  }
 
   private val stageEstimators = {
     val lru = new util.LinkedHashMap[Int, GpuStageMemoryEstimator]() {

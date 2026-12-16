@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,12 +16,28 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
+
 import scala.collection.JavaConverters._
 
 import org.scalatest.funsuite.AnyFunSuite
 
 class PrioritySemaphoreSuite extends AnyFunSuite {
   type TestPrioritySemaphore = PrioritySemaphore[Long]
+
+  test("speculative slots respect memory and task limits without reserving permits") {
+    val semaphore = new TestPrioritySemaphore(10, 2)
+    assert(semaphore.spareSlots(2) == 2)
+    assert(semaphore.spareSlots(6) == 1)
+    assert(semaphore.tryAcquire(6, 0, () => false, 0))
+    assert(semaphore.spareSlots(5) == 0)
+    assert(semaphore.spareSlots(2) == 1)
+    assert(semaphore.tryAcquire(2, 0, () => false, 1))
+    assert(semaphore.spareSlots(1) == 0)
+    semaphore.release(6)
+    semaphore.release(2)
+    assert(semaphore.spareSlots(5) == 2)
+  }
 
   test("tryAcquire should return true if permits are available") {
     val semaphore = new TestPrioritySemaphore(10, 0)
@@ -37,23 +53,33 @@ class PrioritySemaphoreSuite extends AnyFunSuite {
 
     assert(semaphore.tryAcquire(1, 0, () => false, 0))
 
-    val t = new Thread(() => {
+    val started = new CountDownLatch(1)
+    val interrupted = new CountDownLatch(1)
+    val retry = new FutureTask[Long](() => {
       try {
-        semaphore.acquire(() => 1,  () => false, 1, 0)
-        fail("Should not acquire permit")
-      } catch {
-        case _: InterruptedException =>
-          semaphore.acquire(() => 1,  () => false, 1, 0)
+        intercept[InterruptedException] {
+          semaphore.acquire(() => {
+            started.countDown()
+            1L
+          }, () => false, 1, 0)
+        }
+      } finally {
+        interrupted.countDown()
       }
+      semaphore.acquire(() => 1L, () => false, 1, 0)
     })
+    val t = new Thread(retry)
     t.start()
-
-    Thread.sleep(100)
-    t.interrupt()
-
-    semaphore.release(1)
-
-    t.join(1000)
+    try {
+      assert(started.await(5, TimeUnit.SECONDS))
+      t.interrupt()
+      // A concurrent signal may win over interruption in Condition.await.
+      assert(interrupted.await(5, TimeUnit.SECONDS))
+      semaphore.release(1)
+      assert(retry.get(5, TimeUnit.SECONDS) == 1L)
+    } finally {
+      t.interrupt()
+    }
   }
 
   test("multiple threads should handle permits and priority correctly") {
@@ -94,6 +120,7 @@ class PrioritySemaphoreSuite extends AnyFunSuite {
 
     // Here, there should be 5 available permits, but a thread with higher priority (2)
     // is waiting to acquire, therefore we should get rejected here
+    assert(semaphore.spareSlots(5) == 0)
     assert(!semaphore.tryAcquire(5, 0, () => false, 0))
     semaphore.release(5)
     t.join(1000)

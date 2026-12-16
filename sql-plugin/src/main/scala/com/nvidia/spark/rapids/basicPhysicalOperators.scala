@@ -909,7 +909,28 @@ case class GpuProjectExec(
       enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
       enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
     val localEnablePreSplit = enablePreSplit
+    val groupBoundList = if (CrossTaskBatcher.enabled(conf)) {
+      GpuBindReferences.bindGpuReferencesTiered(projectList, child.output, conf, allMetrics)
+    } else {
+      boundProjectList
+    }
+    val rawBatching = CrossTaskProjection.plan(conf, id, groupBoundList,
+      child.output.map(_.dataType), output.map(_.dataType), filter = false)
+    val keepAbove = rawBatching.exists(CrossTaskFusion.keepProjectAboveCoalesce(_, child))
+    val batching = if (keepAbove) None else rawBatching
 
+    val fused = if (keepAbove) None else CrossTaskFusion.executeChain(this)
+    fused.getOrElse {
+      executeProject(boundProjectList, groupBoundList, batching, localEnablePreSplit,
+        numPreSplit, opTime, numOutputRows, numOutputBatches)
+    }
+  }
+
+  private def executeProject(boundProjectList: GpuTieredProject,
+      groupBoundList: GpuTieredProject,
+      batching: Option[CrossTaskProjection], localEnablePreSplit: Boolean,
+      numPreSplit: GpuMetric, opTime: GpuMetric, numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric): RDD[ColumnarBatch] = {
     val rdd = child.executeColumnar()
     // Use mapPartitionsWithIndex (not mapPartitions) so that when a downstream
     // coalesce/union wraps this RDD, our lambda fires once per parent partition
@@ -929,9 +950,13 @@ case class GpuProjectExec(
       // Wrap next() so lazy projection work is counted in the project metric.
       maybeSplitIter.flatMap { split =>
         val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-          boundProjectList.projectAndCloseStreamingWithSplitRetry(
-            sb, allowMultipleOutputBatches = localEnablePreSplit)
+          batching.flatMap(_.tryBatch(split, groupBoundList)) match {
+            case Some(result) => Iterator.single(result)
+            case None =>
+              val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+              boundProjectList.projectAndCloseStreamingWithSplitRetry(
+                sb, allowMultipleOutputBatches = localEnablePreSplit)
+          }
         }
         new Iterator[ColumnarBatch] {
           override def hasNext: Boolean = pieces.hasNext
@@ -1290,7 +1315,7 @@ object GpuFilter {
     }
   }
 
-  private def computeCheckedFilterMask(boundCondition: GpuTieredProject,
+  private[rapids] def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
     withResource(boundCondition.project(cb)) { filterBatch =>
       val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
@@ -1379,9 +1404,19 @@ case class GpuFilterExec(
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val rdd = child.executeColumnar()
     val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(condition), child.output,
       conf, allMetrics)
+    val batching = CrossTaskProjection.plan(conf, id, boundCondition,
+      child.output.map(_.dataType), output.map(_.dataType), filter = true)
+    batching.flatMap(_ => CrossTaskFusion.executeChain(this)).getOrElse {
+      executeFilter(boundCondition, batching, opTime, numOutputRows, numOutputBatches)
+    }
+  }
+
+  private def executeFilter(boundCondition: GpuTieredProject,
+      batching: Option[CrossTaskProjection], opTime: GpuMetric, numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric): RDD[ColumnarBatch] = {
+    val rdd = child.executeColumnar()
     // Mirrors GpuProjectExec: mapPartitionsWithIndex (not flatMap) so that
     // when a downstream coalesce/union wraps this RDD, our lambda fires once
     // per parent partition with that parent's index. GpuNondeterministic
@@ -1391,8 +1426,15 @@ case class GpuFilterExec(
     rdd.mapPartitionsWithIndex { (partIndex, iter) =>
       GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
       iter.flatMap { batch =>
-        GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
-          numOutputBatches, opTime)
+        batching.flatMap(plan => opTime.ns(plan.tryBatch(batch, boundCondition))) match {
+          case Some(filtered) =>
+            numOutputRows += filtered.numRows()
+            numOutputBatches += 1
+            Iterator.single(filtered)
+          case None =>
+            GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
+              numOutputBatches, opTime)
+        }
       }
     }
   }

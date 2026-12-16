@@ -27,6 +27,12 @@ private[rapids] trait RapidsConfResourceEntries {
 
   // Resource Configuration
 
+  val CROSS_TASK_BATCHING = conf("spark.cudf.sql.experimental.crossTaskBatching")
+    .doc("Batch compatible small GPU operations from concurrent tasks on one executor.")
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val PINNED_POOL_SIZE = conf("spark.cudf.memory.pinnedPool.size")
     .doc("The size of the pinned memory pool in bytes unless otherwise specified. " +
       "Use 0 to disable the pool.")

@@ -966,7 +966,17 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
       child.outputOrdering
   }
 
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    coalesceBatches(child.executeColumnar(), GpuColumnVector.extractTypes(schema))
+
+  private[rapids] def coalesceProjected(batches: RDD[ColumnarBatch],
+      types: Array[DataType]): RDD[ColumnarBatch] = {
+    require(goal.isInstanceOf[TargetSize])
+    executeColumnarRDD(coalesceBatches(batches, types))
+  }
+
+  private def coalesceBatches(batches: RDD[ColumnarBatch],
+      dataTypes: Array[DataType]): RDD[ColumnarBatch] = {
     val numInputRows = gpuLongMetric(NUM_INPUT_ROWS)
     val numInputBatches = gpuLongMetric(NUM_INPUT_BATCHES)
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
@@ -975,13 +985,10 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
 
     // cache in local vars to avoid serializing the plan
-    val outputSchema = schema
-    val dataTypes = GpuColumnVector.extractTypes(outputSchema)
     val decompressMemoryTarget = maxDecompressBatchMemory
 
-    val batches = child.executeColumnar()
     val localCodecConfigs = codecConfigs
-    if (outputSchema.isEmpty) {
+    if (dataTypes.isEmpty) {
       batches.mapPartitions { iter =>
         val numRows = iter.map(_.numRows).sum
         val combinedCb = new ColumnarBatch(Array.empty, numRows)

@@ -34,6 +34,9 @@ object TaskRegistryTracker {
   private val registeredThreads = new util.HashSet[Long]()
   private val dedicatedTaskThreads = new util.HashSet[Long]()
 
+  // Includes tasks still preparing their first GPU input, before semaphore admission.
+  private[rapids] def registeredTaskCount: Int = synchronized { taskToThread.size() }
+
   /**
    * Clear the registry. This is used for tests
    */

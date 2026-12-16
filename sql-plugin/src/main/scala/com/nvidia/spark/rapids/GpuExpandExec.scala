@@ -101,37 +101,92 @@ case class GpuExpandExec(
     AttributeSet(projections.flatten.flatMap(_.references))
 
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    // cache in a local to avoid serializing the plan
-    val metricsMap = allMetrics
+    CrossTaskFusion.executeChain(this).getOrElse {
+      // cache in a local to avoid serializing the plan
+      val metricsMap = allMetrics
 
-    var projectionsForBind = projections
-    var attributesForBind = child.output
-    var preprojectIter = identity[Iterator[ColumnarBatch]] _
-    if (preprojectEnabled) {
-      // Tiered projection is enabled, check if pre-projection is needed.
-      val boundPreprojections = GpuBindReferences.bindGpuReferencesTiered(
-        preprojectionList, child.output, conf, metricsMap)
-      if (boundPreprojections.exprTiers.size > 1) {
-        logDebug("GPU expanding with pre-projection.")
-        projectionsForBind = preprojectedProjections
-        attributesForBind = preprojectionList.map(_.toAttribute)
-        val opMetric = metricsMap(OP_TIME_LEGACY)
-        val preproMetric = metricsMap(PRE_PROJECT_TIME)
-        preprojectIter = (iter: Iterator[ColumnarBatch]) => iter.map(cb =>
-          GpuMetric.ns(opMetric, preproMetric) {
-            boundPreprojections.projectAndCloseWithRetrySingleBatch(
-              SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
-          }
-        )
+      var projectionsForBind = projections
+      var attributesForBind = child.output
+      var preprojectIter = identity[Iterator[ColumnarBatch]] _
+      if (preprojectEnabled) {
+        // Tiered projection is enabled, check if pre-projection is needed.
+        val boundPreprojections = GpuBindReferences.bindGpuReferencesTiered(
+          preprojectionList, child.output, conf, metricsMap)
+        if (boundPreprojections.exprTiers.size > 1) {
+          logDebug("GPU expanding with pre-projection.")
+          projectionsForBind = preprojectedProjections
+          attributesForBind = preprojectionList.map(_.toAttribute)
+          val opMetric = metricsMap(OP_TIME_LEGACY)
+          val preproMetric = metricsMap(PRE_PROJECT_TIME)
+          preprojectIter = (iter: Iterator[ColumnarBatch]) => iter.map(cb =>
+            GpuMetric.ns(opMetric, preproMetric) {
+              boundPreprojections.projectAndCloseWithRetrySingleBatch(
+                SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+            }
+          )
+        }
+      }
+
+      val boundProjections = projectionsForBind.map { pl =>
+        GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
+      }
+
+      child.executeColumnar().mapPartitions { it =>
+        new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
       }
     }
+  }
 
-    val boundProjections = projectionsForBind.map { pl =>
-      GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
-    }
-
-    child.executeColumnar().mapPartitions { it =>
-      new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
+  private[rapids] def crossTaskExpandStep(): Option[CrossTaskFusion.ExpandOp] = {
+    if (!CrossTaskBatcher.enabled(conf) ||
+        CrossTaskFusion.dumping(this) ||
+        projections.isEmpty ||
+        output.isEmpty ||
+        !child.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) ||
+        !output.forall(a => CrossTaskProjection.supportedType(a.dataType))) {
+      None
+    } else {
+      val metricsMap = allMetrics
+      var projectionsForBind = projections
+      var attributesForBind = child.output
+      var preBoundOpt: Option[GpuTieredProject] = None
+      var preSupported = true
+      if (preprojectEnabled) {
+        val boundPre = GpuBindReferences.bindGpuReferencesTiered(
+          preprojectionList, child.output, conf, metricsMap)
+        if (boundPre.exprTiers.size > 1) {
+          if (preprojectionList.forall(e => CrossTaskProjection.supportedType(e.dataType)) &&
+              CrossTaskProjection.supported(boundPre)) {
+            projectionsForBind = preprojectedProjections
+            attributesForBind = preprojectionList.map(_.toAttribute)
+            preBoundOpt = Some(boundPre)
+          } else {
+            preSupported = false
+          }
+        }
+      }
+      if (!preSupported) {
+        None
+      } else {
+        val groupProjections = projectionsForBind.map { pl =>
+          GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
+        }
+        if (!groupProjections.forall(CrossTaskProjection.supported)) {
+          None
+        } else {
+          Some(CrossTaskFusion.ExpandOp(
+            preBoundOpt,
+            groupProjections,
+            output.map(_.dataType).toArray,
+            RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf),
+            gpuLongMetric(NUM_INPUT_ROWS),
+            gpuLongMetric(NUM_INPUT_BATCHES),
+            gpuLongMetric(NUM_OUTPUT_ROWS),
+            gpuLongMetric(NUM_OUTPUT_BATCHES),
+            gpuLongMetric(OP_TIME_LEGACY),
+            gpuLongMetric(PRE_PROJECT_TIME)))
+        }
+      }
     }
   }
 

@@ -16,7 +16,8 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import java.io.{Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
+import java.io.{ByteArrayOutputStream, Closeable, EOFException, FileNotFoundException, InputStream,
+  IOException, OutputStream}
 import java.net.URI
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.SeekableByteChannel
@@ -2902,6 +2903,405 @@ class MultiFileParquetPartitionReader(
     maxGpuColumnSizeBytes, skipReadEstimate, compressCfg, execMetrics, partitionSchema, poolConf,
     ignoreMissingFiles, ignoreCorruptFiles) {
 
+  // Keep the relocated metadata of this reader's synthetic file through decode retries.
+  // Delta and Iceberg readers have their own row-level processing and do not enter here.
+  private lazy val batchScan = CrossTaskBatcher.enabled(SQLConf.get) &&
+    !ignoreMissingFiles && !ignoreCorruptFiles && debugDumpPrefix.isEmpty
+  private var outputBlocks = Seq.empty[BlockMetaData]
+  private var dataEnd = 0L
+
+  // While a fused consumer is pulling, only the column chunks need to be buffered. Avoid
+  // serializing a footer three times (estimate, final size, write) for every participant.
+  // A singleton or a failed group gets its own footer on the ordinary reader path.
+  private def deferFooter: Boolean = batchScan
+  private var footerPending = false
+
+  override protected def readAheadEnabled: Boolean = deferFooter
+
+  override protected def decodeAhead(meta: CurrentChunkMeta, data: SpillableHostBuffer,
+      blocks: Seq[DataBlockBase]): Option[SpillableTable] = {
+    // Only immutable chunk state is shared with the worker. In particular, the reader's
+    // outputBlocks, currentTargetBatchSize and footerPending belong to the task thread.
+    val relocated = toBlockMetaDataSeq(blocks)
+    val opts = getParquetOptions(meta.readSchema, meta.clippedSchema, useFieldId)
+    withRetryNoSplit[Option[SpillableTable]] {
+      withResource(data.getDataHostBuffer()) { buffer =>
+        withResource(makeFooter(relocated, meta.clippedSchema)) { footer =>
+          def retain(table: Table): Option[SpillableTable] = {
+            closeOnExcept(table) { _ =>
+              require(table.getRowCount == meta.rowsPerPartition.sum)
+              Some(SpillableTable(table, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+            }
+          }
+          if (useChunkedReader) {
+            withResource(new JniParquetChunkedReader(targetBatchSizeBytes,
+                maxChunkedReaderMemoryUsageSizeBytes, opts, buffer, footer)) { reader =>
+              if (reader.hasNext) {
+                val table = reader.readChunk()
+                if (closeOnExcept(table)(_ => reader.hasNext)) {
+                  // The foreground reader handles multiple chunks and split retries.
+                  withResource(table)(_ => None)
+                } else {
+                  retain(table)
+                }
+              } else {
+                None
+              }
+            }
+          } else {
+            retain(Table.readParquet(opts, buffer, footer))
+          }
+        }
+      }
+    }
+  }
+
+  override protected def finishGpuRead(table: Table,
+      meta: CurrentChunkMeta): GpuDataProducer[Table] = {
+    MakeParquetTableProducer.finish(table, metrics, meta.extraInfo.dateRebaseMode,
+      meta.extraInfo.timestampRebaseMode, isSchemaCaseSensitive, useFieldId,
+      meta.readSchema, meta.clippedSchema, splits)
+  }
+
+  override protected def restorePrefetchedBlocks(
+      blocks: Seq[DataBlockBase], end: Long): Unit = {
+    outputBlocks = toBlockMetaDataSeq(blocks)
+    dataEnd = end
+    footerPending = true
+  }
+
+  override def calculateEstimatedBlocksOutputSize(context: BatchContext): Long = {
+    if (deferFooter) {
+      val blocks = context.origChunkedBlocks.valuesIterator.flatten.toSeq
+      PARQUET_MAGIC.length + ParquetPartitionReader.computeOutputSize(blocks, compressCfg)
+    } else {
+      super.calculateEstimatedBlocksOutputSize(context)
+    }
+  }
+
+  override def calculateFinalBlocksOutputSize(offset: Long,
+      blocks: collection.Seq[DataBlockBase], context: BatchContext): Long = {
+    if (deferFooter) offset else super.calculateFinalBlocksOutputSize(offset, blocks, context)
+  }
+
+  override def writeFileFooter(buffer: HostMemoryBuffer, bufferSize: Long, footerOffset: Long,
+      blocks: Seq[DataBlockBase], context: BatchContext): (HostMemoryBuffer, Long) = {
+    footerPending = deferFooter
+    if (batchScan) {
+      closeOnExcept(buffer) { _ =>
+        outputBlocks = toBlockMetaDataSeq(blocks)
+        dataEnd = footerOffset
+      }
+    }
+    if (footerPending) (buffer, footerOffset)
+    else super.writeFileFooter(buffer, bufferSize, footerOffset, blocks, context)
+  }
+
+  private def makeFooter(blocks: Seq[BlockMetaData], schema: MessageType): HostMemoryBuffer = {
+    val bytes = new ByteArrayOutputStream()
+    writeFooter(bytes, blocks, schema)
+    BytesUtils.writeIntLittleEndian(bytes, bytes.size())
+    bytes.write(PARQUET_MAGIC)
+    closeOnExcept(HostMemoryBuffer.allocate(bytes.size())) { footer =>
+      footer.setBytes(0, bytes.toByteArray, 0, bytes.size())
+      footer
+    }
+  }
+
+  private lazy val scanId = execMetrics.get(NUM_OUTPUT_BATCHES).collect {
+    case WrappedGpuMetric(metric, _) => metric.id
+  }
+
+  private def evolveAndRebase(
+      input: Table,
+      schema: MessageType,
+      readSchema: StructType,
+      dateRebaseMode: DateTimeRebaseMode,
+      timestampRebaseMode: DateTimeRebaseMode): Table = {
+    val raw = new Table(Array.tabulate(input.getNumberOfColumns)(input.getColumn): _*)
+    closeOnExcept(raw) { _ =>
+      GpuParquetScan.throwIfRebaseNeededInExceptionMode(raw, dateRebaseMode, timestampRebaseMode)
+    }
+    val evolved = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(raw, schema, readSchema,
+      isSchemaCaseSensitive, useFieldId)
+    GpuParquetScan.rebaseDateTime(evolved, dateRebaseMode, timestampRebaseMode)
+  }
+
+  private def evaluateGroup(input: Table, schema: MessageType, readSchema: StructType,
+      dateRebaseMode: DateTimeRebaseMode, timestampRebaseMode: DateTimeRebaseMode,
+      inputs: Seq[CrossTaskParquet.Input],
+      pipeline: Option[CrossTaskFusion.Pipeline]): CrossTaskFusion.GroupResult = {
+    val rebased = evolveAndRebase(input, schema, readSchema, dateRebaseMode, timestampRebaseMode)
+    val counts = inputs.map(_.rows).toArray
+    val data = withResource(rebased) { _ =>
+      val bytes = GpuColumnVector.getTotalDeviceMemoryUsed(rebased)
+      if (rebased.getRowCount > 0) {
+        inputs.foreach(in => in.decodedBytes = bytes * in.rows / rebased.getRowCount)
+      }
+      GpuColumnVector.from(rebased, GpuColumnVector.extractTypes(readSchema))
+    }
+    val withParts = if (partitionSchema.isEmpty) {
+      data
+    } else {
+      val (partCounts, partValues) = closeOnExcept(data) { _ =>
+        (inputs.flatMap(_.counts).toArray, inputs.flatMap(_.values).toArray)
+      }
+      withResource(BatchWithPartitionDataUtils.addPartitionValuesToBatch(data, partCounts,
+          partValues, partitionSchema, maxGpuColumnSizeBytes)) { batches =>
+        val first = batches.next()
+        closeOnExcept(first) { _ =>
+          require(!batches.hasNext, "Partition columns require multiple batches")
+        }
+        first
+      }
+    }
+    pipeline match {
+      case Some(p) =>
+        p.evaluateWithCounts(withParts, counts)
+      case None =>
+        withResource(withParts) { _ =>
+          withResource(GpuColumnVector.from(withParts)) { table =>
+            val boundaries = counts.scanLeft(0L)(_ + _).tail.init.map(_.toInt)
+            CrossTaskFusion.GroupResult(
+              CrossTaskBatcher.split(table, boundaries),
+              Array.fill(counts.length)(false))
+          }
+        }
+    }
+  }
+
+  private def decodeGroup(inputs: Seq[CrossTaskParquet.Input], schema: MessageType,
+      opts: ParquetOptions, readSchema: StructType,
+      dateRebaseMode: DateTimeRebaseMode, timestampRebaseMode: DateTimeRebaseMode,
+      fusion: Option[CrossTaskFusion.Pipeline]): CrossTaskFusion.GroupResult = {
+    val rows = inputs.map(_.rows)
+    val blocks = computeBlockMetaData(inputs.flatMap(_.blocks), PARQUET_MAGIC.length)
+    withRetryNoSplit[CrossTaskFusion.GroupResult] {
+      withResource(new ArrayBuffer[HostMemoryBuffer]()) { buffers =>
+        inputs.foreach { in =>
+          val start = if (buffers.isEmpty) 0L else PARQUET_MAGIC.length.toLong
+          buffers += in.buffer.slice(start, in.end - start)
+        }
+        buffers += makeFooter(blocks, schema)
+        val decoded = NvtxIdWithMetrics(NvtxRegistry.PARQUET_DECODE, metrics(GPU_DECODE_TIME)) {
+          if (useChunkedReader) {
+            withResource(new JniParquetChunkedReader(currentTargetBatchSize,
+                maxChunkedReaderMemoryUsageSizeBytes, opts, buffers.toSeq: _*)) { reader =>
+              require(reader.hasNext, "Grouped Parquet input yielded no chunks")
+              val first = reader.readChunk()
+              if (!reader.hasNext) {
+                first
+              } else {
+                withResource(new ArrayBuffer[Table]()) { chunks =>
+                  chunks += first
+                  while (reader.hasNext) {
+                    chunks += reader.readChunk()
+                  }
+                  Table.concatenate(chunks.toSeq: _*)
+                }
+              }
+            }
+          } else {
+            Table.readParquet(opts, buffers.toSeq: _*)
+          }
+        }
+        withResource(decoded) { table =>
+          require(table.getRowCount == rows.sum, "Grouped Parquet row count mismatch")
+          evaluateGroup(table, schema, readSchema, dateRebaseMode, timestampRebaseMode,
+            inputs, fusion)
+        }
+      }
+    }
+  }
+
+  override protected def tryFusedDecode(buffer: HostMemoryBuffer,
+      meta: CurrentChunkMeta): Option[CrossTaskFusion.Ready] = {
+    if (!batchScan) {
+      None
+    } else {
+      val schema = meta.readSchema
+      val types = (schema.fields ++ partitionSchema.fields).map(_.dataType)
+      val activePipeline = scanId.flatMap(CrossTaskFusion.active)
+      activePipeline match {
+        case Some(pipeline) =>
+          if (!types.sameElements(pipeline.inputTypes)) {
+            None
+          } else {
+            tryDecodeGroup(buffer, meta.clippedSchema, schema,
+              getParquetOptions(schema, meta.clippedSchema, useFieldId),
+              meta.extraInfo.dateRebaseMode, meta.extraInfo.timestampRebaseMode,
+              Some(pipeline), Some(meta)).map { case (table, emptyRed) =>
+              withResource(table) { _ =>
+                metrics(NUM_OUTPUT_BATCHES) += 1
+                val rows = outputBlocks.map(_.getRowCount).sum.toInt
+                closeOnExcept(GpuColumnVector.from(table, pipeline.outputTypes)) { batch =>
+                  new CrossTaskFusion.Ready(new CrossTaskFusion.Done(batch, rows, emptyRed))
+                }
+              }
+            }
+          }
+        case None if types.nonEmpty && types.forall(CrossTaskProjection.supportedType) =>
+          tryDecodeGroup(buffer, meta.clippedSchema, schema,
+            getParquetOptions(schema, meta.clippedSchema, useFieldId),
+            meta.extraInfo.dateRebaseMode, meta.extraInfo.timestampRebaseMode,
+            None, Some(meta)).map { case (table, _) =>
+            withResource(table) { _ =>
+              metrics(NUM_OUTPUT_BATCHES) += 1
+              closeOnExcept(GpuColumnVector.from(table, types)) { batch =>
+                new CrossTaskFusion.Ready(batch)
+              }
+            }
+          }
+        case _ => None
+      }
+    }
+  }
+
+  private def tryDecodeGroup(buffer: HostMemoryBuffer, schema: MessageType,
+      readSchema: StructType, opts: => ParquetOptions,
+      dateRebaseMode: DateTimeRebaseMode, timestampRebaseMode: DateTimeRebaseMode,
+      fusion: Option[CrossTaskFusion.Pipeline],
+      meta: Option[CurrentChunkMeta]): Option[(Table, Boolean)] = {
+    scanId.flatMap { id =>
+      val rows = outputBlocks.map(_.getRowCount).sum
+      val fixedAndOffsets = readSchema.fields.iterator.map { f =>
+        f.dataType match {
+          case org.apache.spark.sql.types.StringType | org.apache.spark.sql.types.BinaryType =>
+            GpuBatchUtils.calculateOffsetBufferSize(rows) +
+              (if (f.nullable) GpuBatchUtils.calculateValidityBufferSize(rows) else 0L)
+          case _ =>
+            GpuBatchUtils.estimateGpuMemory(f.dataType, f.nullable, rows)
+        }
+      }.sum
+      val uncompressed = outputBlocks.iterator.map(_.getTotalByteSize).sum
+      val bytes = (fixedAndOffsets + uncompressed)
+        .min(GpuBatchUtils.estimateGpuMemory(readSchema, rows))
+        .max(buffer.getLength)
+      var end = PARQUET_MAGIC.length.toLong
+      val dense = outputBlocks.forall(_.getColumns.asScala.forall { col =>
+        val start = end
+        end += col.getTotalSize
+        col.getStartingPos == start
+      })
+      if (!dense || end != dataEnd || rows >= maxReadBatchSizeRows) {
+        None
+      } else {
+        val key: CrossTaskParquet.Key = (
+          CrossTaskBatcher.stage,
+          id,
+          schema,
+          readSchema,
+          (dateRebaseMode, timestampRebaseMode),
+          fusion.map(_.operatorId))
+        val limit = currentTargetBatchSize.min(maxReadBatchSizeBytes).min(maxGpuColumnSizeBytes)
+        val size = fusion.map(_.estimatedTaskBytes(bytes, rows)).getOrElse(bytes)
+        val batcher = fusion match {
+          case Some(_) => CrossTaskParquet.chain
+          case None => CrossTaskParquet.batcher
+        }
+        var retained: CrossTaskParquet.Input = null
+        def retain(): CrossTaskParquet.Input = {
+          val parts = meta.filter(_ => partitionSchema.nonEmpty)
+          val counts = parts.map(_.rowsPerPartition).getOrElse(Array.empty[Long])
+          val values = parts.map(_.allPartValues.map(_.copy())).getOrElse(Array.empty[InternalRow])
+          retained = new CrossTaskParquet.Input(buffer.slice(0, dataEnd), dataEnd,
+            outputBlocks, rows, counts, values)
+          retained
+        }
+        def decode(group: Seq[CrossTaskParquet.Input]): CrossTaskFusion.GroupResult = {
+          require(group.map(_.rows).sum <= maxReadBatchSizeRows)
+          val res = decodeGroup(group, schema, opts, readSchema, dateRebaseMode,
+            timestampRebaseMode, fusion)
+          closeOnExcept(res.tables) { _ =>
+            if (fusion.isDefined) {
+              metrics.get(FUSED_SCAN_GROUPS).foreach(_ += 1)
+            }
+            res
+          }
+        }
+        def spillable(group: Seq[CrossTaskParquet.Input]): Array[CrossTaskParquet.Output] = {
+          val res = decode(group)
+          withResource(res.tables) { tables =>
+            tables.indices.toArray.safeMap { i =>
+              val out = SpillableTable(tables(i), SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+              tables(i) = null
+              new CrossTaskParquet.Output(out, res.emptyReductions(i))
+            }
+          }
+        }
+        val tc = TaskContext.get()
+        val rowLimit = maxReadBatchSizeRows.longValue()
+        val canBatch = batcher.canBatch(key, size, rows, limit, rowLimit) ||
+          CrossTaskParquet.waiting.canBatch(key, size, rows, limit, rowLimit)
+        val result: Option[(Table, Boolean)] = if (!canBatch) {
+          None
+        } else if (size <= limit / 2 && rows <= rowLimit / 2 &&
+            rows > 0 && size > 0 && GpuDeviceManager.getDeviceId().isDefined &&
+            GpuSemaphore.beforeFirstAcquire(tc) && TaskRegistryTracker.registeredTaskCount > 1) {
+          metrics.get(SCAN_GROUP_REQUESTS).foreach(_ += 1)
+          var output = Option.empty[CrossTaskParquet.Output]
+          try {
+            withResource(retain()) { in =>
+              val ticket = CrossTaskParquet.workers.enqueue(key, size, rows, limit, rowLimit, in,
+                  ScanGpuQueue.decodeGroup[CrossTaskParquet.Output](tc)) { group =>
+                closeOnExcept(spillable(group)) { results =>
+                  metrics.get(SCAN_WORKER_GROUPS).foreach(_ += 1)
+                  Some(results)
+                }
+              }
+              withResource(ticket) { _ =>
+                if (produceNextChunk() && !ticket.ready) {
+                  metrics.get(SCAN_PRODUCER_REFILLS).foreach(_ += 1)
+                }
+                output = ticket.take()
+              }
+            }
+          } catch {
+            case t: Throwable => closeOnExcept(output)(_ => throw t)
+          }
+          output.map { out =>
+            withResource(out) { _ =>
+              metrics.get(SCAN_WORKER_INPUTS).foreach(_ += 1)
+              (out.table.getTable(), out.emptyReduction)
+            }
+          }
+        } else if (GpuSemaphore.tryAcquire(tc) != SemaphoreAcquired) {
+          metrics.get(SCAN_ADMISSION_WAITS).foreach(_ += 1)
+          CrossTaskParquet.waiting.submit(key, size, rows, limit, rowLimit)(
+              retain()) { group =>
+            closeOnExcept(spillable(group)) { results =>
+              metrics.get(SCAN_QUEUED_GROUPS).foreach(_ += 1)
+              results
+            }
+          }.map { out =>
+            withResource(out) { _ =>
+              metrics.get(SCAN_QUEUED_INPUTS).foreach(_ += 1)
+              (out.table.getTable(), out.emptyReduction)
+            }
+          }
+        } else {
+          GpuSemaphore.acquireIfNecessary(tc)
+          batcher.submit(key, size, rows, limit, rowLimit)(retain()) { group =>
+            val res = decode(group)
+            res.tables.indices.toArray.map(i =>
+              new CrossTaskParquet.DirectOutput(res.tables(i), res.emptyReductions(i)))
+          }.map(d => (d.table, d.emptyReduction))
+        }
+        result.map { case (table, emptyRed) =>
+          closeOnExcept(table) { _ =>
+            if (fusion.isDefined) {
+              metrics.get(FUSED_SCAN_INPUTS).foreach(_ += 1)
+              metrics.get(FUSED_SCAN_BYTES).foreach(_ += retained.decodedBytes)
+            }
+            metrics.get(GPU_OUTPUT_BATCH_BYTES).foreach(_ += retained.decodedBytes)
+            GpuTaskMetrics.get.recordOutputBatchBytes(retained.decodedBytes)
+            (table, emptyRed)
+          }
+        }
+      }
+    }
+  }
+
   override def readBufferToTablesAndClose(dataBuffer: HostMemoryBuffer, dataSize: Long,
       clippedSchema: SchemaBase, readDataSchema: StructType,
       extraInfo: ExtraInfo): GpuDataProducer[Table] = {
@@ -2911,13 +3311,54 @@ class MultiFileParquetPartitionReader(
     // About to start using the GPU
     GpuSemaphore.acquireIfNecessary(TaskContext.get())
 
+    val buffers = if (footerPending) {
+      closeOnExcept(dataBuffer) { _ =>
+        Array(dataBuffer, makeFooter(outputBlocks, clippedSchema))
+      }
+    } else {
+      Array(dataBuffer)
+    }
     MakeParquetTableProducer(useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes,
-      conf, currentTargetBatchSize, parseOpts,
-      Array(dataBuffer), metrics,
+      conf, currentTargetBatchSize, parseOpts, buffers, metrics,
       extraInfo.dateRebaseMode, extraInfo.timestampRebaseMode,
       extraInfo.hasInt96Timestamps, isSchemaCaseSensitive, useFieldId, readDataSchema,
       clippedSchema, splits, debugDumpPrefix, debugDumpAlways)
   }
+}
+
+private object CrossTaskParquet {
+  final class Input(val buffer: HostMemoryBuffer, val end: Long,
+      val blocks: Seq[BlockMetaData], val rows: Long, val counts: Array[Long],
+      val values: Array[InternalRow]) extends AutoCloseable {
+    var decodedBytes = 0L
+    override def close(): Unit = withResource(buffer)(_ => ())
+  }
+  final class Output(val table: SpillableTable, val emptyReduction: Boolean) extends AutoCloseable {
+    override def close(): Unit = table.close()
+  }
+  final class DirectOutput(val table: Table, val emptyReduction: Boolean) extends AutoCloseable {
+    override def close(): Unit = table.close()
+  }
+  type Key = (
+      (Int, Int),
+      Long,
+      MessageType,
+      StructType,
+      (DateTimeRebaseMode, DateTimeRebaseMode),
+      Option[Int])
+  val workers = new ScanGroupQueue[Key, Input, Output](
+    ScanGpuQueue.dispatch, maxMembers = 16, collectMicros = 1500,
+    windowMicros = base => {
+      val active = TaskRegistryTracker.registeredTaskCount
+      if (active <= 2) 300L else if (active <= 4) base else 3500L
+    })
+  // Collect only during actual semaphore wait. The ordinary GPU-ready path remains separate.
+  val waiting = new CrossTaskBatcher[Key, Input, Output]("queued Parquet",
+    maxMembers = 16, collectMicros = 0, pullOnAdmission = true,
+    beforeSeal = () => GpuSemaphore.acquireIfNecessary(TaskContext.get()))
+  val batcher = new CrossTaskBatcher[Key, Input, DirectOutput]("Parquet decode", maxMembers = 16)
+  val chain = new CrossTaskBatcher[Key, Input, DirectOutput]("Parquet+chain",
+    maxMembers = 16, collectMicros = 500)
 }
 
 /**
@@ -3785,22 +4226,30 @@ object MakeParquetTableProducer extends Logging {
             throw new IOException(s"Error when processing ${splits.mkString("; ")}$dumpMsg", e)
         }
       }
-      closeOnExcept(table) { _ =>
-        GpuParquetScan.throwIfRebaseNeededInExceptionMode(table, dateRebaseMode,
-          timestampRebaseMode)
-        if (readDataSchema.length < table.getNumberOfColumns) {
-          throw new QueryExecutionException(s"Expected ${readDataSchema.length} columns " +
-            s"but read ${table.getNumberOfColumns} from ${splits.mkString("; ")}")
-        }
-      }
-      metrics(NUM_OUTPUT_BATCHES) += 1
-      val evolvedSchemaTable = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(table,
-        clippedParquetSchema, readDataSchema, isSchemaCaseSensitive, useFieldId)
-      val outputTable = GpuParquetScan.rebaseDateTime(evolvedSchemaTable, dateRebaseMode,
-        timestampRebaseMode)
-      GpuMetric.recordOutputBatchBytes(outputTable, metrics.get(GPU_OUTPUT_BATCH_BYTES))
-      new SingleGpuDataProducer(outputTable)
+      finish(table, metrics, dateRebaseMode, timestampRebaseMode, isSchemaCaseSensitive,
+        useFieldId, readDataSchema, clippedParquetSchema, splits)
     }
+  }
+
+  private[parquet] def finish(table: Table, metrics: Map[String, GpuMetric],
+      dateRebaseMode: DateTimeRebaseMode, timestampRebaseMode: DateTimeRebaseMode,
+      isSchemaCaseSensitive: Boolean, useFieldId: Boolean, readDataSchema: StructType,
+      clippedParquetSchema: MessageType, splits: Array[PartitionedFile]): GpuDataProducer[Table] = {
+    closeOnExcept(table) { _ =>
+      GpuParquetScan.throwIfRebaseNeededInExceptionMode(table, dateRebaseMode,
+        timestampRebaseMode)
+      if (readDataSchema.length < table.getNumberOfColumns) {
+        throw new QueryExecutionException(s"Expected ${readDataSchema.length} columns " +
+          s"but read ${table.getNumberOfColumns} from ${splits.mkString("; ")}")
+      }
+    }
+    metrics(NUM_OUTPUT_BATCHES) += 1
+    val evolvedSchemaTable = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(table,
+      clippedParquetSchema, readDataSchema, isSchemaCaseSensitive, useFieldId)
+    val outputTable = GpuParquetScan.rebaseDateTime(evolvedSchemaTable, dateRebaseMode,
+      timestampRebaseMode)
+    GpuMetric.recordOutputBatchBytes(outputTable, metrics.get(GPU_OUTPUT_BATCH_BYTES))
+    new SingleGpuDataProducer(outputTable)
   }
 }
 

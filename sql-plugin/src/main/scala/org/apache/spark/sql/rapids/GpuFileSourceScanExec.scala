@@ -439,6 +439,26 @@ case class GpuFileSourceScanExec(
           // Track the actual data size read from the file system, excluding data being pruned
           // by meta-level pruning.
           bf += "readBufferSize" -> createSizeMetric(DEBUG_LEVEL, "size of read buffer")
+          if (rapidsConf.get(RapidsConf.CROSS_TASK_BATCHING)) {
+            bf += FUSED_SCAN_GROUPS -> createMetric(MODERATE_LEVEL, "cross-task fused groups")
+            bf += SCAN_ADMISSION_WAITS -> createMetric(MODERATE_LEVEL, "scan admission waits")
+            bf += SCAN_QUEUED_GROUPS -> createMetric(MODERATE_LEVEL, "scan queued groups")
+            bf += SCAN_QUEUED_INPUTS -> createMetric(MODERATE_LEVEL, "scan queued inputs")
+            bf += SCAN_GROUP_REQUESTS -> createMetric(MODERATE_LEVEL, "scan worker group requests")
+            bf += SCAN_WORKER_GROUPS -> createMetric(MODERATE_LEVEL, "scan worker groups")
+            bf += SCAN_WORKER_INPUTS -> createMetric(MODERATE_LEVEL, "scan worker inputs")
+            bf += SCAN_PRODUCER_REFILLS ->
+              createMetric(MODERATE_LEVEL, "scan refills before worker result")
+            bf += SCAN_READ_AHEAD -> createMetric(MODERATE_LEVEL, "scan read ahead chunks")
+            bf += SCAN_READ_AHEAD_HITS -> createMetric(MODERATE_LEVEL, "scan ready chunks")
+            bf += SCAN_GPU_SUBMITTED -> createMetric(MODERATE_LEVEL, "scan GPU requests")
+            bf += SCAN_GPU_DECODED -> createMetric(MODERATE_LEVEL, "scan worker decoded chunks")
+            bf += SCAN_GPU_READY -> createMetric(MODERATE_LEVEL, "scan GPU ready chunks")
+            bf += SCAN_OVERLAPPED_COPIES ->
+              createMetric(MODERATE_LEVEL, "scan copies during decode or admission")
+            bf += FUSED_SCAN_INPUTS -> createMetric(MODERATE_LEVEL, "cross-task fused inputs")
+            bf += FUSED_SCAN_BYTES -> createSizeMetric(MODERATE_LEVEL, "cross-task decoded bytes")
+          }
           bf ++= createParquetRowGroupMetrics()
           bf ++= createHybridScanGdsMetrics()
         }

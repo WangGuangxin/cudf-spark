@@ -861,6 +861,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
   override def shutdown(): Unit = {
     RapidsPluginUtils.safeShutdown(
       Seq(
+        () => ScanGpuQueue.shutdown(),
         () => GpuTimeZoneDB.shutdown(),
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),

@@ -182,6 +182,152 @@ def test_parquet_read_coalescing_multiple_files(spark_tmp_path, parquet_gens, re
             conf=all_confs)
 
 
+@pytest.mark.parametrize("chunked", [True, False])
+def test_cross_task_parquet_filter_project(spark_tmp_path, chunked):
+    data_path = spark_tmp_path + "/cross_task"
+    with_cpu_session(lambda spark: spark.range(0, 48000, numPartitions=24)
+                     .selectExpr("id", "if(id % 11 = 0, null, id % 101) as v")
+                     .write.parquet(data_path))
+    conf = {
+        "spark.cudf.sql.experimental.crossTaskBatching": "true",
+        "spark.cudf.sql.format.parquet.reader.type": "COALESCING",
+        "spark.cudf.sql.reader.chunked": str(chunked).lower(),
+        "spark.sql.files.maxPartitionBytes": "128k",
+        "spark.sql.files.openCostInBytes": "128k",
+        "spark.sql.parquet.filterPushdown": "false",
+    }
+    # Some partitions lose every row. A partition-dependent expression must always run
+    # on the original task, even when its input filter was evaluated by another task.
+    def filtered(spark):
+        return spark.read.parquet(data_path).filter("v > 23 and id < 21000")
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: filtered(spark).selectExpr("id * 3L", "v + 5L"), conf=conf)
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: filtered(spark).selectExpr("id", "spark_partition_id()"), conf=conf)
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path).filter("v > 5000")
+        .selectExpr("id * 3L", "v + 5L"), conf=conf)
+
+
+def test_cross_task_parquet_partition_values(spark_tmp_path):
+    path = spark_tmp_path + "/partitioned"
+    with_cpu_session(lambda spark: spark.range(0, 120000, numPartitions=16)
+                     .selectExpr("id", "if(id % 11 = 0, null, id % 101) as v",
+                                 "cast(id % 4 as int) as p")
+                     .write.partitionBy("p").parquet(path))
+    # Several files can contribute to a task, with different partition values. Keep both
+    # partially empty and fully empty tasks after evaluating the filter.
+    conf = {
+        "spark.cudf.sql.experimental.crossTaskBatching": "true",
+        "spark.cudf.sql.format.parquet.reader.type": "COALESCING",
+        "spark.sql.files.maxPartitionBytes": "128k",
+        "spark.sql.files.openCostInBytes": "32k",
+        "spark.sql.parquet.filterPushdown": "false",
+    }
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(path).filter("id < 65432 and v > 30")
+        .selectExpr("p + 7", "id * 3L + v"), conf=conf)
+
+
+@allow_non_gpu("CollectLimitExec")
+@pytest.mark.parametrize("chunked", [True, False])
+def test_cross_task_parquet_read_ahead(spark_tmp_path, chunked):
+    path = spark_tmp_path + "/read_ahead"
+    with_cpu_session(lambda spark: spark.range(0, 960000, numPartitions=4)
+                     .selectExpr("id", "if(id % 7 = 0, null, id % 101) as v",
+                                 "cast(id % 3 as int) as p")
+                     .write.partitionBy("p").parquet(path))
+    # Each file has 80,000 rows and two long columns, over 1 MiB decoded. Read
+    # multiple files per task but only one file per chunk.
+    conf = {
+        "spark.cudf.sql.experimental.crossTaskBatching": "true",
+        "spark.cudf.sql.format.parquet.reader.type": "COALESCING",
+        "spark.cudf.sql.reader.chunked": str(chunked).lower(),
+        "spark.cudf.sql.reader.batchSizeRows": "100000",
+        "spark.sql.files.minPartitionNum": "1",
+        "spark.sql.files.maxPartitionBytes": "8m",
+        "spark.sql.files.openCostInBytes": "32k",
+        "spark.sql.parquet.filterPushdown": "false",
+    }
+
+    def read(spark, threshold=95):
+        return spark.read.parquet(path).filter(f"v > {threshold} and id < 910000") \
+            .selectExpr("id * 3L as k", "v + 7L as n", "p + 1 as part")
+
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    # Bound downstream coalescing so LIMIT stops while the reader still owns queued chunks.
+    limit_conf = copy_and_update(conf, {"spark.cudf.sql.batchSizeBytes": "2097152"})
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: read(spark, 13).limit(37), conf=limit_conf)
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+
+
+@pytest.mark.parametrize("chunked", [True, False])
+def test_cross_task_parquet_join_and_partial_agg(spark_tmp_path, chunked):
+    fact_path = spark_tmp_path + "/cross_task_fact"
+    dim_path = spark_tmp_path + "/cross_task_dim"
+    with_cpu_session(lambda spark: spark.range(0, 60000, numPartitions=20)
+                     .selectExpr(
+                         "id",
+                         "cast(id % 17 as int) as k",
+                         "cast(id % 5 as string) as flag",
+                         "date_add(date'2020-01-01', cast(id % 40 as int)) as dt",
+                         "if(id % 13 = 0, null, cast((id % 997) / 10.0 as decimal(12,2))) as price",
+                         "cast((id % 7) / 100.0 as decimal(12,2)) as disc")
+                     .write.parquet(fact_path))
+    with_cpu_session(lambda spark: spark.range(0, 12, numPartitions=2)
+                     .selectExpr("cast(id as int) as dk", "cast(id * 2 as string) as dname")
+                     .write.parquet(dim_path))
+    conf = {
+        "spark.cudf.sql.experimental.crossTaskBatching": "true",
+        "spark.cudf.sql.format.parquet.reader.type": "COALESCING",
+        "spark.cudf.sql.reader.chunked": str(chunked).lower(),
+        "spark.sql.files.maxPartitionBytes": "128k",
+        "spark.sql.files.openCostInBytes": "32k",
+        "spark.sql.parquet.filterPushdown": "false",
+        "spark.sql.autoBroadcastJoinThreshold": "10m",
+    }
+
+    def grouped_join_agg(spark):
+        f = spark.read.parquet(fact_path).filter("dt >= date'2020-01-10' and id < 42000")
+        d = spark.read.parquet(dim_path)
+        return f.join(d, f.k == d.dk, "inner") \
+            .groupBy("flag", "dname") \
+            .agg({"price": "sum", "disc": "avg", "id": "count"})
+
+    def scalar_reduction_agg(spark):
+        return spark.read.parquet(fact_path) \
+            .filter("dt < date'2020-01-25' and id < 25000") \
+            .selectExpr("price * disc as rev") \
+            .agg({"rev": "sum", "*": "count"})
+
+    def empty_reduction_agg(spark):
+        return spark.read.parquet(fact_path) \
+            .filter("id < 0") \
+            .selectExpr("price * disc as rev") \
+            .agg({"rev": "sum", "*": "count"})
+
+    def rollup_join_agg(spark):
+        f = spark.read.parquet(fact_path).filter("dt >= date'2020-01-10' and id < 42000")
+        d = spark.read.parquet(dim_path)
+        return f.join(d, f.k == d.dk, "inner") \
+            .rollup("flag", "dname") \
+            .agg({"price": "sum", "disc": "avg", "id": "count"})
+
+    def filtered_scalar_agg(spark):
+        return spark.read.parquet(fact_path).selectExpr(
+            "count(1) filter (where k < 5) as c1",
+            "avg(price) filter (where k < 5) as a1",
+            "count(1) filter (where k >= 5) as c2",
+            "avg(price) filter (where k >= 5) as a2")
+
+    assert_gpu_and_cpu_are_equal_collect(grouped_join_agg, conf=conf)
+    assert_gpu_and_cpu_are_equal_collect(scalar_reduction_agg, conf=conf)
+    assert_gpu_and_cpu_are_equal_collect(empty_reduction_agg, conf=conf)
+    assert_gpu_and_cpu_are_equal_collect(rollup_join_agg, conf=conf)
+    assert_gpu_and_cpu_are_equal_collect(filtered_scalar_agg, conf=conf)
+
+
 @pytest.mark.parametrize('v1_enabled_list', ["", "parquet"])
 def test_parquet_read_avoid_coalesce_incompatible_files(spark_tmp_path, v1_enabled_list):
     data_path = spark_tmp_path + '/PARQUET_DATA'

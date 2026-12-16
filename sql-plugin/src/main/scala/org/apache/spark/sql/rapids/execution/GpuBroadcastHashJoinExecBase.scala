@@ -16,21 +16,26 @@
 
 package org.apache.spark.sql.rapids.execution
 
+import scala.collection.mutable.ArrayBuffer
+
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 import com.nvidia.spark.rapids.shims.{GpuBroadcastJoinMeta, ShimBinaryExecNode}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
-import org.apache.spark.sql.catalyst.plans.{JoinType, LeftAnti}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 abstract class GpuBroadcastHashJoinMetaBase(
@@ -248,7 +253,239 @@ abstract class GpuBroadcastHashJoinExecBase(
     throw new IllegalStateException(
       "GpuBroadcastHashJoin does not support row-based processing")
 
+  def crossTaskJoinStep(): Option[(CrossTaskFusion.BroadcastJoinOp, SparkPlan)] = {
+    val joinTypeSupported = (buildSide == GpuBuildRight &&
+        (joinType == Inner || joinType == LeftOuter ||
+          joinType == LeftSemi || joinType == LeftAnti)) ||
+      (buildSide == GpuBuildLeft && joinType == Inner)
+    if (!CrossTaskFusion.enabled(conf) ||
+        isNullAwareAntiJoin || condition.isDefined ||
+        !joinTypeSupported || CrossTaskFusion.dumping(this) ||
+        !streamedPlan.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) ||
+        !output.forall(a => CrossTaskProjection.supportedType(a.dataType)) ||
+        !boundStreamKeys.forall(CrossTaskProjection.supportedExpr) ||
+        !boundBuildKeys.forall(CrossTaskProjection.supportedExpr)) {
+      None
+    } else {
+      val numOutputRows = gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+      val numOutputBatches = gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
+      val opTime = gpuLongMetric(GpuMetric.OP_TIME_LEGACY)
+      val streamTime = gpuLongMetric(GpuMetric.STREAM_TIME)
+      val joinTime = gpuLongMetric(GpuMetric.JOIN_TIME)
+      val hashTableBuilds = gpuLongMetric(GpuMetric.HASH_TABLE_BUILDS)
+      val hashTableRebuilds = gpuLongMetric(GpuMetric.HASH_TABLE_REBUILDS)
+      val hashTableReuses = gpuLongMetric(GpuMetric.HASH_TABLE_REUSES)
+
+      val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
+      val joinOptions = RapidsConf.getJoinOptions(conf, targetSize)
+      val enableHashTableReuse = RapidsConf.HASH_TABLE_REUSE.get(conf)
+      val broadcastRelation = broadcastExchange.executeColumnarBroadcast[Any]()
+      val buildSchema = getBroadcastPlan(buildPlan).schema
+      val postProjectionAndClose = buildSidePostProjection
+      val (cachedPostProjectionAndClose, cachedPostProjectionKey, cachedBoundBuildKeys) =
+        if (enableHashTableReuse) {
+          (
+            cachedBuildSidePostProjection,
+            buildSidePostProjectionKey,
+            GpuBindReferences.bindGpuReferencesNoMetrics(buildKeys, buildPlan.output))
+        } else {
+          (None, Seq.empty[Seq[Expression]], Seq.empty[GpuExpression])
+        }
+      val localJoinId = id
+      val localJoinType = joinType
+      val localBuildSide = buildSide
+      val localCompareNullsEqual = compareNullsEqual
+      val localBuildKeys = buildKeys
+      val localBoundBuildKeys = boundBuildKeys
+      val localBoundStreamKeys = boundStreamKeys
+      val localStreamAttrs = streamedPlan.output
+      val localOutputTypes = output.map(_.dataType).toArray
+      val localLeftLen = left.output.length
+      val filterOutNull = GpuHashJoin.buildSideNeedsNullFilter(
+        localJoinType, localCompareNullsEqual, localBuildSide, localBuildKeys)
+
+      def materializeBuild(): (ColumnarBatch, HashBackendProvider) = {
+        val (broadcastBuiltBatch, _) =
+          GpuBroadcastHelper.getBroadcastBuiltBatchAndStreamIter(
+            broadcastRelation, buildSchema, Iterator.empty)
+        val provider = closeOnExcept(broadcastBuiltBatch) { _ =>
+          val broadcastBatch = broadcastRelation.value match {
+            case batch: SerializeConcatHostBuffersDeserializeBatch => Some(batch)
+            case _ => None
+          }
+          if (enableHashTableReuse) {
+            broadcastBatch.map { batch =>
+              val tc = TaskContext.get()
+              val demandId = HashBuildDemandId(localJoinId, tc.stageId(), tc.stageAttemptNumber())
+              batch.createCachedHashBackendProvider(localBuildSide, demandId,
+                cachedPostProjectionKey, cachedBoundBuildKeys, localCompareNullsEqual,
+                filterOutNull, cachedPostProjectionAndClose,
+                HashBuildMetrics(hashTableBuilds, hashTableRebuilds, hashTableReuses))
+            }.getOrElse(OnDemandHashBackendProvider)
+          } else {
+            OnDemandHashBackendProvider
+          }
+        }
+        val builtBatch = postProjectionAndClose.map(_(broadcastBuiltBatch))
+          .getOrElse(broadcastBuiltBatch)
+        (builtBatch, provider)
+      }
+
+      def extractTaggedJoinOutput(
+          cb: ColumnarBatch,
+          taskPos: Int): (ColumnarBatch, GpuColumnVector) = {
+        val ids = cb.column(taskPos).asInstanceOf[GpuColumnVector].incRefCount()
+        closeOnExcept(ids) { _ =>
+          val cols = (0 until cb.numCols()).filter(_ != taskPos).map { i =>
+            cb.column(i).asInstanceOf[GpuColumnVector].incRefCount()
+          }
+          (new ColumnarBatch(cols.toArray, cb.numRows()), ids)
+        }
+      }
+
+      val runGroup = (batch: ColumnarBatch, taskIds: GpuColumnVector, numTasks: Int) => {
+        if (batch.numRows() == 0) {
+          withResource(batch) { _ =>
+            withResource(taskIds) { _ =>
+              val emptyCols = localOutputTypes.safeMap(dt => GpuColumnVector.fromNull(0, dt))
+              val out = closeOnExcept(emptyCols) { _ =>
+                (new ColumnarBatch(emptyCols.toArray, 0), GpuColumnVector.fromNull(0, IntegerType))
+              }
+              numOutputBatches += numTasks
+              out
+            }
+          }
+        } else {
+          val taggedStream = closeOnExcept(taskIds) { _ =>
+            withResource(batch) { _ =>
+              val cols = (0 until batch.numCols()).map(i =>
+                batch.column(i).asInstanceOf[GpuColumnVector].incRefCount()) :+ taskIds
+              new ColumnarBatch(cols.toArray, batch.numRows())
+            }
+          }
+          val taskIdAttr = AttributeReference("__cross_task_id", IntegerType, nullable = false)()
+          val taggedAttrs = localStreamAttrs :+ taskIdAttr
+          val (rawBuilt, provider) = closeOnExcept(taggedStream)(_ => materializeBuild())
+          val nullFiltered = closeOnExcept(taggedStream) { _ =>
+            if (filterOutNull) {
+              val sb = closeOnExcept(rawBuilt)(
+                SpillableColumnarBatch(_, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+              GpuHashJoin.filterNullsWithRetryAndClose(sb, localBoundBuildKeys)
+            } else {
+              rawBuilt
+            }
+          }
+          val spillableBuilt = closeOnExcept(taggedStream) { _ =>
+            withResource(nullFiltered)(LazySpillableColumnarBatch(_, "built"))
+          }
+          val lazyStream = Iterator.single(taggedStream).map { cb =>
+            withResource(cb)(LazySpillableColumnarBatch(_, "stream_batch"))
+          }
+          val joinIter = new HashJoinIterator(
+            spillableBuilt,
+            localBoundBuildKeys,
+            None,
+            lazyStream,
+            localBoundStreamKeys,
+            taggedAttrs,
+            joinOptions,
+            localJoinType,
+            localBuildSide,
+            localCompareNullsEqual,
+            None,
+            opTime,
+            joinTime,
+            provider)
+          val batches = new ArrayBuffer[ColumnarBatch]()
+          closeOnExcept(batches) { _ =>
+            withResource(joinIter) { _ =>
+              while (joinIter.hasNext) {
+                batches += joinIter.next()
+              }
+            }
+            val taskPos = if (localBuildSide == GpuBuildRight) {
+              localStreamAttrs.length
+            } else {
+              localLeftLen + localStreamAttrs.length
+            }
+            val (outBatch, outIds) = if (batches.isEmpty) {
+              val emptyCols = localOutputTypes.safeMap(dt => GpuColumnVector.fromNull(0, dt))
+              closeOnExcept(emptyCols) { _ =>
+                (new ColumnarBatch(emptyCols.toArray, 0), GpuColumnVector.fromNull(0, IntegerType))
+              }
+            } else if (batches.length == 1) {
+              withResource(batches.head) { single =>
+                batches.clear()
+                extractTaggedJoinOutput(single, taskPos)
+              }
+            } else {
+              val totalRows = batches.map(_.numRows().toLong).sum
+              if (totalRows > Int.MaxValue) {
+                throw new GpuSplitAndRetryOOM("Fused broadcast join exceeded batch row limit")
+              }
+              val taggedTypes = GpuColumnVector.extractTypes(batches.head)
+              val merged = RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
+                withResource(batches.toSeq.safeMap(GpuColumnVector.from)) { tables =>
+                  withResource(ai.rapids.cudf.Table.concatenate(tables: _*)) { cat =>
+                    GpuColumnVector.from(cat, taggedTypes)
+                  }
+                }
+              }
+              batches.safeClose()
+              batches.clear()
+              withResource(merged)(extractTaggedJoinOutput(_, taskPos))
+            }
+            numOutputRows += outBatch.numRows()
+            numOutputBatches += numTasks
+            (outBatch, outIds)
+          }
+        }
+      }
+
+      val runFallback = (it: Iterator[ColumnarBatch]) => {
+        val (rawBuilt, provider) =
+          GpuBroadcastHelper.getBroadcastBuiltBatchAndStreamIter(
+            broadcastRelation,
+            buildSchema,
+            new CollectTimeIterator(NvtxRegistry.BROADCAST_JOIN_STREAM, it, streamTime)) match {
+            case (bBatch, sIter) =>
+              val p = closeOnExcept(bBatch) { _ =>
+                val broadcastBatch = broadcastRelation.value match {
+                  case batch: SerializeConcatHostBuffersDeserializeBatch => Some(batch)
+                  case _ => None
+                }
+                if (enableHashTableReuse) {
+                  broadcastBatch.map { batch =>
+                    val tc = TaskContext.get()
+                    val demandId = HashBuildDemandId(
+                      localJoinId, tc.stageId(), tc.stageAttemptNumber())
+                    batch.createCachedHashBackendProvider(localBuildSide, demandId,
+                      cachedPostProjectionKey, cachedBoundBuildKeys, localCompareNullsEqual,
+                      filterOutNull, cachedPostProjectionAndClose,
+                      HashBuildMetrics(hashTableBuilds, hashTableRebuilds, hashTableReuses))
+                  }.getOrElse(OnDemandHashBackendProvider)
+                } else {
+                  OnDemandHashBackendProvider
+                }
+              }
+              val built = postProjectionAndClose.map(_(bBatch)).getOrElse(bBatch)
+              ((built, sIter), p)
+          }
+        doJoin(rawBuilt._1, rawBuilt._2, joinOptions, numOutputRows, numOutputBatches,
+          opTime, joinTime, provider)
+      }
+
+      Some((CrossTaskFusion.BroadcastJoinOp(runGroup, runFallback), streamedPlan))
+    }
+  }
+
   protected def doColumnarBroadcastJoin(): RDD[ColumnarBatch] = {
+    CrossTaskFusion.executeChain(this).getOrElse {
+      doUnfusedColumnarBroadcastJoin()
+    }
+  }
+
+  private def doUnfusedColumnarBroadcastJoin(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)

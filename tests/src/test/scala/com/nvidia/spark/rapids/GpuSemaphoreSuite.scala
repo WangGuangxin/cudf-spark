@@ -105,6 +105,30 @@ class GpuSemaphoreSuite extends AnyFunSuite
       assert(numWaiting == numExpectedWaiting, "The number of waiting tasks didn't match")
   }
 
+  test("nested scan materialization reuses only the worker's own permit") {
+    GpuDeviceManager.setRmmTaskInitEnabled(false)
+    val owner = mockContext(1)
+    val other = mockContext(2)
+    val error = new IllegalStateException("failed scan")
+    val thrown = intercept[IllegalStateException] {
+      GpuSemaphore.withScanGroupPermit(owner) {
+        assertAcquired(GpuSemaphore.tryAcquire(owner))
+        GpuSemaphore.acquireIfNecessary(owner)
+        GpuSemaphore.releaseIfNecessary(owner)
+        assert(GpuSemaphore.beforeFirstAcquire(owner))
+        assertNotAcquired(0, GpuSemaphore.tryAcquire(other))
+        throw error
+      }
+    }
+    assert(thrown eq error)
+    try {
+      assertAcquired(GpuSemaphore.tryAcquire(owner))
+      assert(!GpuSemaphore.beforeFirstAcquire(owner))
+    } finally {
+      GpuSemaphore.releaseIfNecessary(owner)
+    }
+  }
+
   test("multi tryAcquire") {
     GpuDeviceManager.setRmmTaskInitEnabled(false)
     val context = mockContext(1)
