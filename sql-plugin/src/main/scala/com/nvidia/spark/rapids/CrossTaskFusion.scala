@@ -139,7 +139,8 @@ object CrossTaskFusion {
       bound: GpuTieredProject,
       rows: GpuMetric,
       batches: GpuMetric,
-      time: GpuMetric) extends StepOp {
+      time: GpuMetric,
+      predicate: Option[CrossTaskExpressions.Plan] = None) extends StepOp {
 
     override def evalGroup(
         batch: ColumnarBatch,
@@ -177,7 +178,7 @@ object CrossTaskFusion {
     }
 
     override def evalFallback(iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] =
-      iter.flatMap(b => GpuFilter.filterAndClose(b, bound, rows, batches, time))
+      iter.flatMap(b => GpuFilter.filterWithMask(b, bound, rows, batches, time, predicate))
   }
 
   final case class ProjectOp(
@@ -745,7 +746,8 @@ object CrossTaskFusion {
                 bound,
                 f.gpuLongMetric(NUM_OUTPUT_ROWS),
                 f.gpuLongMetric(NUM_OUTPUT_BATCHES),
-                f.gpuLongMetric(OP_TIME_LEGACY))
+                f.gpuLongMetric(OP_TIME_LEGACY),
+                CrossTaskExpressions.predicate(f, bound))
               cur = f.child
             } else {
               supportedChain = false

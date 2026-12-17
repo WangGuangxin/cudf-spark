@@ -896,7 +896,8 @@ case class GpuProjectExec(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
       DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
-    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
+    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CPU_BRIDGE_WAIT_TIME)) ++
+    CrossTaskExpressions.metrics(this)
 
   override def internalDoExecuteColumnar() : RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
@@ -932,6 +933,8 @@ case class GpuProjectExec(
       numPreSplit: GpuMetric, opTime: GpuMetric, numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric): RDD[ColumnarBatch] = {
     val rdd = child.executeColumnar()
+    val counters = CrossTaskExpressions.stats(this)
+    val partial = if (batching.isEmpty) CrossTaskExpressions.partial(this) else None
     // Use mapPartitionsWithIndex (not mapPartitions) so that when a downstream
     // coalesce/union wraps this RDD, our lambda fires once per parent partition
     // with that parent's index. GpuNondeterministic expressions
@@ -950,11 +953,19 @@ case class GpuProjectExec(
       // Wrap next() so lazy projection work is counted in the project metric.
       maybeSplitIter.flatMap { split =>
         val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-          batching.flatMap(_.tryBatch(split, groupBoundList)) match {
+          batching.flatMap(_.tryBatch(split, groupBoundList, counters)) match {
             case Some(result) => Iterator.single(result)
             case None =>
-              val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-              boundProjectList.projectAndCloseStreamingWithSplitRetry(
+              val prepared = closeOnExcept(split) { _ =>
+                partial.flatMap(p => p.prepare(split).map((_, p.remaining)))
+              }
+              val (input, project) = prepared match {
+                case Some((cb, rest)) =>
+                  closeOnExcept(cb)(_ => withResource(split)(_ => (cb, rest)))
+                case None => (split, boundProjectList)
+              }
+              val sb = SpillableColumnarBatch(input, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+              project.projectAndCloseStreamingWithSplitRetry(
                 sb, allowMultipleOutputBatches = localEnablePreSplit)
           }
         }
@@ -1217,9 +1228,19 @@ object GpuFilter {
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
+    filterWithMask(batch, boundCondition, numOutputRows, numOutputBatches, filterTime, None)
+  }
+
+  private[rapids] def filterWithMask(batch: ColumnarBatch,
+      boundCondition: GpuTieredProject,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      filterTime: GpuMetric,
+      predicate: Option[CrossTaskExpressions.Plan]): Iterator[ColumnarBatch] = {
     if (boundCondition.areAllRetryable) {
       val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-      filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches, filterTime)
+      filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches,
+        filterTime, predicate)
     } else {
       filterAndCloseNoRetry(batch, boundCondition, numOutputRows, numOutputBatches,
         filterTime)
@@ -1245,7 +1266,8 @@ object GpuFilter {
       boundCondition: GpuTieredProject,
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
-      opTime: GpuMetric): Iterator[ColumnarBatch] = {
+      opTime: GpuMetric,
+      predicate: Option[CrossTaskExpressions.Plan]): Iterator[ColumnarBatch] = {
     val ret = withRetry(input, splitSpillableInHalfByRows) { sb =>
       // Checkpoint before each attempt, as the project's split-retry path does: a split that
       // succeeded is committed, so a later split's retry must restore only its own attempt.
@@ -1253,7 +1275,10 @@ object GpuFilter {
       withResource(sb.getColumnarBatch()) { cb =>
         withRestoreOnRetry(boundCondition.retryables) {
           NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, opTime) {
-            GpuFilter(cb, boundCondition)
+            predicate.flatMap(_.evaluate(cb)) match {
+              case Some(mask) => doFilter(checkedMask(mask), cb)
+              case None => GpuFilter(cb, boundCondition)
+            }
           }
         }
       }
@@ -1317,7 +1342,11 @@ object GpuFilter {
 
   private[rapids] def computeCheckedFilterMask(boundCondition: GpuTieredProject,
       cb: ColumnarBatch): Option[cudf.ColumnVector] = {
-    withResource(boundCondition.project(cb)) { filterBatch =>
+    checkedMask(boundCondition.project(cb))
+  }
+
+  private def checkedMask(mask: ColumnarBatch): Option[cudf.ColumnVector] = {
+    withResource(mask) { filterBatch =>
       val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
       // If  filter is a noop then return a None for the mask
       if (allEntriesAreTrue(filterMask)) {
@@ -1369,7 +1398,8 @@ case class GpuFilterExec(
     CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
       DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
     CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
-      DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
+      DESCRIPTION_CPU_BRIDGE_WAIT_TIME)) ++
+    CrossTaskExpressions.metrics(this)
 
   // Split out all the IsNotNulls from condition.
   private val (notNullPreds, _) = splitConjunctivePredicates(condition).partition {
@@ -1417,6 +1447,9 @@ case class GpuFilterExec(
       batching: Option[CrossTaskProjection], opTime: GpuMetric, numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric): RDD[ColumnarBatch] = {
     val rdd = child.executeColumnar()
+    val counters = CrossTaskExpressions.stats(this)
+    val predicate = CrossTaskExpressions.predicate(this, boundCondition)
+    val wholeBatch = if (predicate.isDefined) None else batching
     // Mirrors GpuProjectExec: mapPartitionsWithIndex (not flatMap) so that
     // when a downstream coalesce/union wraps this RDD, our lambda fires once
     // per parent partition with that parent's index. GpuNondeterministic
@@ -1426,14 +1459,14 @@ case class GpuFilterExec(
     rdd.mapPartitionsWithIndex { (partIndex, iter) =>
       GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
       iter.flatMap { batch =>
-        batching.flatMap(plan => opTime.ns(plan.tryBatch(batch, boundCondition))) match {
+        wholeBatch.flatMap(plan => opTime.ns(plan.tryBatch(batch, boundCondition, counters))) match {
           case Some(filtered) =>
             numOutputRows += filtered.numRows()
             numOutputBatches += 1
             Iterator.single(filtered)
           case None =>
-            GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
-              numOutputBatches, opTime)
+            GpuFilter.filterWithMask(batch, boundCondition, numOutputRows,
+              numOutputBatches, opTime, predicate)
         }
       }
     }

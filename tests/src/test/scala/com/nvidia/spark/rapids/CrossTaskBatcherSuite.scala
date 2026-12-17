@@ -24,7 +24,7 @@ import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.ExprId
-import org.apache.spark.sql.rapids.GpuAdd
+import org.apache.spark.sql.rapids.{GpuAdd, GpuAnd, GpuGreaterThan, GpuLength, GpuLower, GpuUpper}
 import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType, IntegerType, LongType, StringType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -556,6 +556,56 @@ class CrossTaskBatcherSuite extends AnyFunSuite {
     assert(CrossTaskProjection.supportedType(GpuUnsignedLongType))
     assert(!CrossTaskProjection.supportedType(new StructType()))
     assert(!CrossTaskProjection.supportedExpr(GpuSparkPartitionID()))
+  }
+
+  test("compact predicates keep validity flags and remap repeated bound references") {
+    val purchase = GpuBoundReference(4, BooleanType, nullable = true)(ExprId(7), "purchase")
+    val user = GpuBoundReference(0, StringType, nullable = true)(ExprId(8), "user")
+    val app = GpuBoundReference(1, StringType, nullable = true)(ExprId(9), "app")
+    val expr = GpuAnd(GpuAnd(GpuIsNotNull(purchase), purchase),
+      GpuAnd(GpuIsNotNull(user), GpuIsNotNull(app)))
+    assert(CrossTaskExpressions.eligible(expr))
+    val compact = CrossTaskExpressions.compact(Seq(expr))
+    assert(compact.extract.exprTiers.head ==
+      Seq(purchase, GpuIsNotNull(user), GpuIsNotNull(app)))
+    val refs = compact.compute.exprTiers.head.head.collect { case b: GpuBoundReference => b }
+    assert(refs.map(_.ordinal) == Seq(0, 0, 1, 2))
+    assert(refs.forall(_.dataType == BooleanType))
+    assert(refs.map(_.nullable) == Seq(true, true, false, false))
+  }
+
+  test("a narrow filter reads only the predicate input even after cache column pruning") {
+    val count = GpuBoundReference(2, IntegerType, nullable = true)(ExprId(3), "count")
+    val expr = GpuAnd(GpuIsNotNull(count), GpuGreaterThan(count, GpuLiteral(0, IntegerType)))
+    assert(CrossTaskExpressions.eligible(expr))
+    val compact = CrossTaskExpressions.compact(Seq(expr))
+    assert(compact.extract.exprTiers.head == Seq(count))
+    assert(compact.compute.exprTiers.head.head.collect {
+      case b: GpuBoundReference => b.ordinal
+    } == Seq(0, 0))
+  }
+
+  test("partial string projection deduplicates inputs without changing the result order") {
+    val first = GpuBoundReference(9, StringType, nullable = true)(ExprId(3), "first")
+    val second = GpuBoundReference(2, StringType, nullable = false)(ExprId(4), "second")
+    val exprs = Seq(GpuAlias(GpuUpper(first), "upper")(), GpuLength(second), GpuLower(first))
+    assert(exprs.forall(CrossTaskExpressions.eligible))
+    val compact = CrossTaskExpressions.compact(exprs)
+    assert(compact.extract.exprTiers.head == Seq(first, second))
+    assert(compact.compute.exprTiers.head.flatMap(_.collect {
+      case b: GpuBoundReference => b.ordinal
+    }) == Seq(0, 1, 0))
+    assert(compact.compute.exprTiers.head.map(_.dataType) ==
+      Seq(StringType, IntegerType, StringType))
+  }
+
+  test("partition state, CPU bridges and nested inputs are never shared") {
+    assert(!CrossTaskExpressions.eligible(GpuSparkPartitionID()))
+    val bridge = GpuCpuBridgeExpression(Seq.empty,
+      org.apache.spark.sql.catalyst.expressions.Literal("x"), StringType, true)
+    assert(!CrossTaskExpressions.eligible(GpuUpper(bridge)))
+    val nested = GpuBoundReference(0, new StructType(), true)(ExprId(1), "nested")
+    assert(!CrossTaskExpressions.eligible(GpuIsNull(nested)))
   }
 
   test("task ID partitioning preserves per-task rows including empty tasks") {

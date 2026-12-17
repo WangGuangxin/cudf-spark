@@ -159,18 +159,29 @@ private[rapids] case class CrossTaskProjection(
 
   // Consume input only on success. A singleton, timeout or split request retains the original
   // input and uses the operator's regular spillable, split-and-retry iterator.
-  def tryBatch(input: ColumnarBatch, project: GpuTieredProject): Option[ColumnarBatch] = {
-    val result = closeOnExcept(input) { _ =>
+  def tryBatch(input: ColumnarBatch, project: GpuTieredProject,
+      stats: Option[CrossTaskExpressions.Stats] = None): Option[ColumnarBatch] = {
+    closeOnExcept(input) { _ =>
+      tryBorrowed(input, project, stats).map { out =>
+        closeOnExcept(out)(_ => withResource(input)(_ => out))
+      }
+    }
+  }
+
+  def tryBorrowed(input: ColumnarBatch, project: GpuTieredProject,
+      stats: Option[CrossTaskExpressions.Stats]): Option[ColumnarBatch] = {
+    val result = {
       val rows = input.numRows()
       val size = math.max(GpuColumnVector.getTotalDeviceMemoryUsed(input),
         rows.toLong * math.max(8L, outputWidth))
       val batcher = if (filter) filters else projects
+      if (size >= target) stats.foreach(_.large += 1)
       GpuSemaphore.acquireIfNecessary(TaskContext.get())
       batcher.submit((CrossTaskBatcher.stage, operatorId), size, rows, target) {
         GpuColumnVector.from(input)
       } { tables =>
         val offsets = tables.map(_.getRowCount.toInt).scanLeft(0)(_ + _).tail.init.toArray
-        withRetryNoSplit[Array[Table]] {
+        val outputs = withRetryNoSplit[Array[Table]] {
           withResource(Table.concatenate(tables: _*)) { merged =>
             withResource(GpuColumnVector.from(merged, inputTypes)) { batch =>
               withResource(project.project(batch)) { projected =>
@@ -185,11 +196,18 @@ private[rapids] case class CrossTaskProjection(
             }
           }
         }
+        stats.foreach(_.group += 1)
+        outputs
       }
     }
+    if (result.isEmpty) stats.foreach(_.miss += 1)
     result.map { table =>
       withResource(table) { _ =>
-        withResource(input)(_ => GpuColumnVector.from(table, outputTypes))
+        stats.foreach { counters =>
+          counters.input += 1
+          counters.row += input.numRows()
+        }
+        GpuColumnVector.from(table, outputTypes)
       }
     }
   }
