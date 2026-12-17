@@ -54,12 +54,12 @@ private[rapids] final class CrossTaskBatcher[K, I <: AutoCloseable, O <: AutoClo
       }
     }
 
-    def await(): Option[O] = {
+    def await(sample: Option[CrossTaskBatcher.Sample]): Option[O] = {
       try {
         result.get(responseMillis, TimeUnit.MILLISECONDS)
       } catch {
         case _: TimeoutException =>
-          result.complete(None)
+          if (result.complete(None)) sample.foreach(_.timeout = true)
           result.join()
         case e: InterruptedException =>
           abandon()
@@ -68,7 +68,7 @@ private[rapids] final class CrossTaskBatcher[K, I <: AutoCloseable, O <: AutoClo
     }
   }
 
-  private class Group {
+  private class Group(val created: Long) {
     val requests = ArrayBuffer.empty[Request]
     val full = new CountDownLatch(1)
     var bytes = 0L
@@ -94,20 +94,31 @@ private[rapids] final class CrossTaskBatcher[K, I <: AutoCloseable, O <: AutoClo
   def submit(key: K, bytes: Long, rows: Long, limit: Long, rowLimit: Long = Int.MaxValue)(
       retain: => I)(
       run: Seq[I] => Array[O]): Option[O] = {
+    submitWithWork(key, bytes, rows, limit, rowLimit, None, None, sealPair = false)(retain)(run)
+  }
+
+  // With independent work, publish first. Every caller executes its own work and the
+  // first to finish seals the group. No caller waits just to collect more members.
+  def submitWithWork(key: K, bytes: Long, rows: Long, limit: Long, rowLimit: Long,
+      local: Option[() => Unit], sample: Option[CrossTaskBatcher.Sample], sealPair: Boolean)(
+      retain: => I)(run: Seq[I] => Array[O]): Option[O] = {
     if (bytes <= 0 || bytes >= limit || rows <= 0 || rows >= rowLimit ||
         (collectMicros > 0 && !canBatch(key, bytes, rows, limit, rowLimit))) {
+      sample.foreach(_.rejected = true)
       None
     } else {
       val request = new Request(retain)
       val (group, leader) = pending.synchronized {
+        val now = if (sample.isDefined) System.nanoTime() else 0L
         val g = pending.get(key) match {
           case Some(current) if current.fits(bytes, rows, limit, rowLimit) => current
           case previous =>
             previous.foreach(_.full.countDown())
-            val created = new Group
+            val created = new Group(now)
             pending.update(key, created)
             created
         }
+        if (g.requests.nonEmpty) sample.foreach(_.joinNs = now - g.created)
         g.bytes += bytes
         g.rows += rows
         g.requests += request
@@ -117,18 +128,42 @@ private[rapids] final class CrossTaskBatcher[K, I <: AutoCloseable, O <: AutoClo
           pending.remove(key)
           g.full.countDown()
         }
+        // A pair can run immediately. Racing arrivals can still join before the claim.
+        if (sealPair && g.requests.size == 2) g.full.countDown()
         (g, g.requests.size == 1)
       }
-      if (leader || pullOnAdmission) claim(key, group, request, run) else request.await()
+      if (leader || pullOnAdmission || local.isDefined) {
+        claim(key, group, request, run, local, sample)
+      } else {
+        awaitResult(request, sample)
+      }
     }
   }
 
-  private def claim(key: K, group: Group, request: Request, run: Seq[I] => Array[O]): Option[O] = {
+  private def awaitResult(request: Request,
+      sample: Option[CrossTaskBatcher.Sample]): Option[O] = sample match {
+    case Some(s) => s.waitFor(request.await(sample))
+    case None => request.await(sample)
+  }
+
+  private def claim(key: K, group: Group, request: Request, run: Seq[I] => Array[O],
+      local: Option[() => Unit], sample: Option[CrossTaskBatcher.Sample]): Option[O] = {
     var admissionFailure: Throwable = null
     try {
       // No queue monitor is held here. New arrivals can join during GPU contention.
       beforeSeal()
-      if (collectMicros > 0) group.full.await(collectMicros, TimeUnit.MICROSECONDS)
+      local match {
+        case Some(work) => work()
+        case None if collectMicros > 0 =>
+          def collect(): Unit = {
+            group.full.await(collectMicros, TimeUnit.MICROSECONDS)
+          }
+          sample match {
+            case Some(s) => s.waitFor(collect())
+            case None => collect()
+          }
+        case _ =>
+      }
     } catch {
       case t: Throwable => admissionFailure = t
     }
@@ -142,12 +177,13 @@ private[rapids] final class CrossTaskBatcher[K, I <: AutoCloseable, O <: AutoClo
       }
     }
     if (worker) {
+      if (group.requests.size == 1) sample.foreach(_.singleton = true)
       execute(group, request, admissionFailure, run)
     } else if (admissionFailure != null) {
       request.abandon()
       throw admissionFailure
     } else {
-      request.await()
+      awaitResult(request, sample)
     }
   }
 
@@ -199,6 +235,20 @@ private[rapids] final class CrossTaskBatcher[K, I <: AutoCloseable, O <: AutoClo
 }
 
 object CrossTaskBatcher {
+  // Owned by one submitting task. Never update another task's SQL accumulators.
+  private[rapids] final class Sample {
+    var rejected = false
+    var timeout = false
+    var singleton = false
+    var joinNs = 0L
+    var waitNs = 0L
+
+    def waitFor[T](work: => T): T = {
+      val start = System.nanoTime()
+      try work finally waitNs += System.nanoTime() - start
+    }
+  }
+
   def enabled(conf: SQLConf): Boolean = {
     RapidsConf.CROSS_TASK_BATCHING.get(conf) &&
       RapidsConf.MAX_CONCURRENT_GPU_TASKS.get(conf) != 1 &&

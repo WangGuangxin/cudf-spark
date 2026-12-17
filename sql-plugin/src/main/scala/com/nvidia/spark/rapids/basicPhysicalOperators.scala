@@ -956,17 +956,9 @@ case class GpuProjectExec(
           batching.flatMap(_.tryBatch(split, groupBoundList, counters)) match {
             case Some(result) => Iterator.single(result)
             case None =>
-              val prepared = closeOnExcept(split) { _ =>
-                partial.flatMap(p => p.prepare(split).map((_, p.remaining)))
-              }
-              val (input, project) = prepared match {
-                case Some((cb, rest)) =>
-                  closeOnExcept(cb)(_ => withResource(split)(_ => (cb, rest)))
-                case None => (split, boundProjectList)
-              }
-              val sb = SpillableColumnarBatch(input, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-              project.projectAndCloseStreamingWithSplitRetry(
-                sb, allowMultipleOutputBatches = localEnablePreSplit)
+              val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+              boundProjectList.projectAndCloseWithPartial(
+                sb, localEnablePreSplit, partial)
           }
         }
         new Iterator[ColumnarBatch] {
@@ -1066,7 +1058,8 @@ case class GpuProjectExec(
   }
 
   private [this] def projectWithRetrySingleBatchInternal(sb: SpillableColumnarBatch,
-      closeInputBatch: Boolean): ColumnarBatch = {
+      closeInputBatch: Boolean,
+      partial: Option[CrossTaskExpressions.Partial] = None): ColumnarBatch = {
     if (areAllRetryable) {
       // If all of the expressions are retryable we can just run everything and retry it
       // at the top level. If some things are not retryable we need to split them up and
@@ -1078,7 +1071,7 @@ case class GpuProjectExec(
         // caller asked us not to close `sb`, increment the ref count to
         // compensate.
         val sbForRetry = if (closeInputBatch) sb else sb.incRefCount()
-        GpuProjectExec.runWithSplitRetry(sbForRetry, retryables, project(_))
+        GpuProjectExec.runWithSplitRetry(sbForRetry, retryables, projectPiece(_, partial))
       } else {
         val sbToClose = if (closeInputBatch) {
           Some(sb)
@@ -1090,7 +1083,7 @@ case class GpuProjectExec(
           RmmRapidsRetryIterator.withRetryNoSplit {
             withResource(sb.getColumnarBatch()) { cb =>
               withRestoreOnRetry(retryables) {
-                project(cb)
+                projectPiece(cb, partial)
               }
             }
           }
@@ -1148,11 +1141,22 @@ case class GpuProjectExec(
 
   def projectAndCloseStreamingWithSplitRetry(
       sb: SpillableColumnarBatch,
-      allowMultipleOutputBatches: Boolean): Iterator[ColumnarBatch] = closeOnExcept(sb) { _ =>
+      allowMultipleOutputBatches: Boolean): Iterator[ColumnarBatch] =
+    projectAndCloseWithPartial(sb, allowMultipleOutputBatches, None)
+
+  private def projectPiece(cb: ColumnarBatch,
+      partial: Option[CrossTaskExpressions.Partial]): ColumnarBatch = partial match {
+    case Some(p) if cb.numRows() > 0 => p.project(cb)
+    case _ => project(cb)
+  }
+
+  private[rapids] def projectAndCloseWithPartial(sb: SpillableColumnarBatch,
+      allowMultipleOutputBatches: Boolean,
+      partial: Option[CrossTaskExpressions.Partial]): Iterator[ColumnarBatch] = closeOnExcept(sb) { _ =>
     if (allowMultipleOutputBatches &&
         areAllRetryable &&
         RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
-      GpuProjectExec.runStreamingWithSplitRetry(sb, retryables, project(_))
+      GpuProjectExec.runStreamingWithSplitRetry(sb, retryables, projectPiece(_, partial))
     } else {
       new Iterator[ColumnarBatch] {
         @volatile private var consumed = false
@@ -1171,7 +1175,7 @@ case class GpuProjectExec(
           }
           consumed = true
           onClose.foreach(_.removeCallback())
-          projectAndCloseWithRetrySingleBatch(sb)
+          projectWithRetrySingleBatchInternal(sb, closeInputBatch = true, partial = partial)
         }
       }
     }

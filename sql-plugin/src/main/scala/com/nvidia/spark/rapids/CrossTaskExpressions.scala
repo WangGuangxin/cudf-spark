@@ -21,7 +21,7 @@ import scala.collection.mutable.ArrayBuffer
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuGreaterThan, GpuGreaterThanOrEqual, GpuLength, GpuLessThan, GpuLessThanOrEqual, GpuLower, GpuNot, GpuOr, GpuUpper}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -36,23 +36,50 @@ private[rapids] object CrossTaskExpressions {
   private val misses = "crossTaskExpressionMisses"
   private val oversized = "crossTaskExpressionOversized"
 
+  private val singleton = "crossTaskExpressionSingletons"
+  private val rejected = "crossTaskExpressionRejected"
+  private val timeout = "crossTaskExpressionTimeouts"
+  private val waitTime = "crossTaskExpressionWait"
+  private val joinTime = "crossTaskExpressionJoin"
+  private val concatTime = "crossTaskExpressionConcat"
+  private val splitTime = "crossTaskExpressionSplit"
+  private val localTime = "crossTaskExpressionLocal"
+
   def metrics(op: GpuExec): Map[String, GpuMetric] = {
     if (!CrossTaskBatcher.enabled(op.conf)) {
       Map.empty
     } else {
       Map(groups -> "groups", inputs -> "inputs", rows -> "rows",
-        misses -> "fallbacks", oversized -> "oversized inputs").map { case (key, name) =>
+        misses -> "fallbacks", oversized -> "oversized inputs", singleton -> "singletons",
+        rejected -> "rejected inputs", timeout -> "timeouts").map { case (key, name) =>
         key -> op.createMetric(GpuMetric.MODERATE_LEVEL, "cross-task expression " + name)
+      } ++ Map(waitTime -> "wait", joinTime -> "join delay", concatTime -> "concat",
+        splitTime -> "split", localTime -> "local work").map { case (key, name) =>
+        key -> op.createNanoTimingMetric(GpuMetric.MODERATE_LEVEL,
+          "cross-task expression " + name + " time")
       }
     }
   }
 
   final case class Stats(group: GpuMetric, input: GpuMetric, row: GpuMetric,
-      miss: GpuMetric, large: GpuMetric)
+      miss: GpuMetric, large: GpuMetric, single: GpuMetric, reject: GpuMetric,
+      timedOut: GpuMetric, waitTime: GpuMetric, joinTime: GpuMetric, concatTime: GpuMetric,
+      splitTime: GpuMetric, localTime: GpuMetric) {
+    def record(sample: CrossTaskBatcher.Sample): Unit = {
+      if (sample.singleton) single += 1
+      if (sample.rejected) reject += 1
+      if (sample.timeout) timedOut += 1
+      waitTime += sample.waitNs
+      joinTime += sample.joinNs
+    }
+  }
 
   def stats(op: GpuExec): Option[Stats] = op.allMetrics.get(groups).map { g =>
     Stats(g, op.gpuLongMetric(inputs), op.gpuLongMetric(rows),
-      op.gpuLongMetric(misses), op.gpuLongMetric(oversized))
+      op.gpuLongMetric(misses), op.gpuLongMetric(oversized), op.gpuLongMetric(singleton),
+      op.gpuLongMetric(rejected), op.gpuLongMetric(timeout), op.gpuLongMetric(waitTime),
+      op.gpuLongMetric(joinTime), op.gpuLongMetric(concatTime), op.gpuLongMetric(splitTime),
+      op.gpuLongMetric(localTime))
   }
 
   // Determinism alone does not exclude partition state, UDFs, CPU bridges or ANSI failures.
@@ -100,7 +127,9 @@ private[rapids] object CrossTaskExpressions {
         None
       } else {
         withResource(compact.extract.project(input)) { narrow =>
+          // Reuse extracted validity columns even when no peer arrives.
           projection.tryBorrowed(narrow, compact.compute, Some(counters))
+            .orElse(Some(compact.compute.project(narrow)))
         }
       }
     }
@@ -125,20 +154,40 @@ private[rapids] object CrossTaskExpressions {
     }
   }
 
-  final case class Partial(group: Plan, remaining: GpuTieredProject) {
-    // Extra columns are appended to the task's original input, never to another task's
-    // batch. Rebuild ordinary vectors because the result is no longer a contiguous batch.
-    def prepare(input: ColumnarBatch): Option[ColumnarBatch] = {
-      group.evaluate(input).map { result =>
-        withResource(result) { _ =>
-          require(result.numRows() == input.numRows())
-          val cols = (0 until input.numCols() + result.numCols()).safeMap { i =>
-            val c = if (i < input.numCols()) input.column(i)
-              else result.column(i - input.numCols())
-            val gpu = c.asInstanceOf[GpuColumnVector]
-            GpuColumnVector.from(gpu.getBase.incRefCount(), gpu.dataType())
+  // Non-negative slots index shared columns. Negative slots encode local index i as -1-i.
+  private[rapids] def outputSlots(width: Int, selected: Seq[Int]): Array[Int] = {
+    val indices = selected.zipWithIndex.toMap
+    var local = 0
+    Array.tabulate(width) { i =>
+      indices.getOrElse(i, {
+        local += 1
+        -local
+      })
+    }
+  }
+
+  final case class Partial(group: Plan, remaining: GpuTieredProject, slots: Array[Int]) {
+    // Run within the ordinary projection retry boundary. Only the compact view is shared.
+    // An early peer may finish the GPU work while this task is still in a CPU bridge.
+    def project(input: ColumnarBatch): ColumnarBatch = {
+      withResource(group.compact.extract.project(input)) { narrow =>
+        withResource(ArrayBuffer.empty[ColumnarBatch]) { local =>
+          def computeLocal(): Unit = {
+            local += group.counters.localTime.ns(remaining.project(input))
           }
-          new ColumnarBatch(cols.toArray, input.numRows())
+          val grouped = group.projection.tryBorrowed(narrow, group.compact.compute,
+            Some(group.counters), Some(() => computeLocal()))
+          withResource(grouped.getOrElse(group.compact.compute.project(narrow))) { shared =>
+            // Admission can reject the input before the local callback is invoked.
+            if (local.isEmpty) computeLocal()
+            require(shared.numRows() == input.numRows() && local.head.numRows() == input.numRows())
+            val cols = slots.toSeq.safeMap { slot =>
+              val c = if (slot >= 0) shared.column(slot) else local.head.column(-1 - slot)
+              val gpu = c.asInstanceOf[GpuColumnVector]
+              GpuColumnVector.from(gpu.getBase.incRefCount(), gpu.dataType())
+            }
+            new ColumnarBatch(cols.toArray, input.numRows())
+          }
         }
       }
     }
@@ -157,20 +206,15 @@ private[rapids] object CrossTaskExpressions {
           if (eligible(bound)) Some((idx, bound)) else None
         case _ => None
       }
-      if (selected.isEmpty) {
+      if (selected.isEmpty || selected.size == p.projectList.size) {
         None
       } else {
         plan(p, selected.map(_._2)).map { group =>
-          val extra = selected.map { case (index, expr) =>
-            index -> AttributeReference("grouped", expr.dataType, expr.nullable)()
-          }
-          val substitutions = extra.toMap
-          val exprs = p.projectList.zipWithIndex.map { case (expr, i) =>
-            substitutions.getOrElse[NamedExpression](i, expr)
-          }
+          val slots = outputSlots(p.projectList.size, selected.map(_._1))
+          val exprs = p.projectList.zipWithIndex.collect { case (expr, i) if slots(i) < 0 => expr }
           val remaining = GpuBindReferences.bindGpuReferencesTiered(
-            exprs, original ++ extra.map(_._2), p.conf, p.allMetrics)
-          Partial(group, remaining)
+            exprs, original, p.conf, p.allMetrics)
+          Partial(group, remaining, slots)
         }
       }
     }

@@ -608,6 +608,112 @@ class CrossTaskBatcherSuite extends AnyFunSuite {
     assert(!CrossTaskExpressions.eligible(GpuIsNull(nested)))
   }
 
+  test("overlap local work and let the first ready task claim the group") {
+    val batcher = new CrossTaskBatcher[String, Item, Item]("overlap", collectMicros = 5000000)
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val pool = Executors.newSingleThreadExecutor()
+    val inputs = Array(new Item(0), new Item(1))
+    val outputs = Array(new Item(12), new Item(13))
+    val samples = Array.fill(2)(new CrossTaskBatcher.Sample)
+    val localCalls = new AtomicInteger()
+    def run(i: Int): Option[Int] = {
+      def local(): Unit = {
+        localCalls.incrementAndGet()
+        if (i == 0) {
+          entered.countDown()
+          assert(release.await(5, TimeUnit.SECONDS))
+        }
+      }
+      val result = batcher.submitWithWork("x", 1, 1, 10, 10, Some(() => local()),
+        Some(samples(i)), sealPair = true)(inputs(i)) { group =>
+        assert(i == 1)
+        assert(group.map(_.value) == Seq(0, 1))
+        outputs.clone()
+      }
+      result.map(out => withResource(out)(_.value))
+    }
+    try {
+      val first = pool.submit(new Callable[Option[Int]] {
+        override def call(): Option[Int] = run(0)
+      })
+      assert(entered.await(5, TimeUnit.SECONDS))
+      assert(run(1).contains(13))
+      release.countDown()
+      assert(first.get(5, TimeUnit.SECONDS).contains(12))
+      assert(localCalls.get() == 2)
+      assert(samples(1).waitNs == 0 && samples(1).joinNs >= 0)
+      assert((inputs ++ outputs).forall(_.closed.get() == 1))
+    } finally {
+      release.countDown()
+      pool.shutdownNow()
+    }
+  }
+
+  test("failed local work abandons a delivered output without losing its peer's result") {
+    val batcher = new CrossTaskBatcher[String, Item, Item]("local failure")
+    val first = new Item(1)
+    val second = new Item(2)
+    val dropped = new Item(10)
+    val kept = new Item(20)
+    def failAfterDelivery(): Unit = {
+      val peer = batcher.submitWithWork("x", 1, 1, 10, 10, Some(() => ()),
+        None, sealPair = true)(second)(_ => Array(dropped, kept))
+      assert(peer.map(out => withResource(out)(_.value)).contains(20))
+      throw new IllegalStateException("local failure")
+    }
+    val error = intercept[IllegalStateException] {
+      batcher.submitWithWork("x", 1, 1, 10, 10, Some(() => failAfterDelivery()),
+        None, sealPair = true)(first)(_ => fail("claimed twice"))
+    }
+    assert(error.getMessage == "local failure")
+    assert(Seq(first, second, dropped, kept).forall(_.closed.get() == 1))
+  }
+
+  test("overlap singles do not sleep and rejected inputs skip local callbacks") {
+    val batcher = new CrossTaskBatcher[String, Item, Item]("bypass", collectMicros = 5000000)
+    val input = new Item(1)
+    val single = new CrossTaskBatcher.Sample
+    val large = new CrossTaskBatcher.Sample
+    var calls = 0
+    def run(size: Int, sample: CrossTaskBatcher.Sample): Unit = {
+      assert(batcher.submitWithWork("x", size, 1, 10, 10, Some(() => calls += 1),
+        Some(sample), sealPair = true)(input)(_ => fail("ran a singleton")).isEmpty)
+    }
+    run(1, single)
+    run(9, large)
+    assert(calls == 1 && input.closed.get() == 1)
+    assert(single.singleton && single.waitNs == 0 && !single.rejected)
+    assert(!large.singleton && large.rejected && large.waitNs == 0)
+  }
+
+  test("a ready pair wakes the collector without waiting for a full group") {
+    val batcher = new CrossTaskBatcher[String, Item, Item]("pair", maxMembers = 8,
+      collectMicros = 30000000, responseMillis = 5000)
+    val pool = Executors.newFixedThreadPool(2)
+    val inputs = Seq(new Item(0), new Item(1))
+    try {
+      val jobs = inputs.map { in =>
+        pool.submit(new Callable[Option[Int]] {
+          override def call(): Option[Int] = {
+            batcher.submitWithWork("x", 1, 1, 10, 10, None, None, sealPair = true)(in) {
+              group => group.map(item => new Item(item.value + 10)).toArray
+            }.map(out => withResource(out)(_.value))
+          }
+        })
+      }
+      assert(jobs.map(_.get(5, TimeUnit.SECONDS)) == Seq(Some(10), Some(11)))
+      assert(inputs.forall(_.closed.get() == 1))
+    } finally {
+      pool.shutdownNow()
+    }
+  }
+
+  test("merge local and shared output columns in original projection order") {
+    val slots = CrossTaskExpressions.outputSlots(6, Seq(0, 3, 5))
+    assert(slots.toSeq == Seq(0, -1, -2, 1, -3, 2))
+  }
+
   test("task ID partitioning preserves per-task rows including empty tasks") {
     withResource(CrossTaskProjection.makeTaskIds(Seq(2L, 0L, 3L, 0L))) { orderedIds =>
       assert(CrossTaskProjection.orderedTaskBoundaries(orderedIds.getBase, 4).toSeq ==

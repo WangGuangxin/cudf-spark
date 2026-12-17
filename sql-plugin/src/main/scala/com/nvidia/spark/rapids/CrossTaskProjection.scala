@@ -169,7 +169,8 @@ private[rapids] case class CrossTaskProjection(
   }
 
   def tryBorrowed(input: ColumnarBatch, project: GpuTieredProject,
-      stats: Option[CrossTaskExpressions.Stats]): Option[ColumnarBatch] = {
+      stats: Option[CrossTaskExpressions.Stats],
+      local: Option[() => Unit] = None): Option[ColumnarBatch] = {
     val result = {
       val rows = input.numRows()
       val size = math.max(GpuColumnVector.getTotalDeviceMemoryUsed(input),
@@ -177,19 +178,28 @@ private[rapids] case class CrossTaskProjection(
       val batcher = if (filter) filters else projects
       if (size >= target) stats.foreach(_.large += 1)
       GpuSemaphore.acquireIfNecessary(TaskContext.get())
-      batcher.submit((CrossTaskBatcher.stage, operatorId), size, rows, target) {
+      val sample = stats.map(_ => new CrossTaskBatcher.Sample)
+      val answer = batcher.submitWithWork((CrossTaskBatcher.stage, operatorId), size, rows,
+          target, Int.MaxValue, local, sample, sealPair = true) {
         GpuColumnVector.from(input)
       } { tables =>
         val offsets = tables.map(_.getRowCount.toInt).scanLeft(0)(_ + _).tail.init.toArray
         val outputs = withRetryNoSplit[Array[Table]] {
-          withResource(Table.concatenate(tables: _*)) { merged =>
+          val combined = GpuMetric.nsOption(stats.map(_.concatTime)) {
+            Table.concatenate(tables: _*)
+          }
+          withResource(combined) { merged =>
             withResource(GpuColumnVector.from(merged, inputTypes)) { batch =>
               withResource(project.project(batch)) { projected =>
                 withResource(GpuColumnVector.from(projected)) { out =>
+                  def split(table: Table, indices: Array[Int]): Array[Table] =
+                    GpuMetric.nsOption(stats.map(_.splitTime)) {
+                      CrossTaskBatcher.split(table, indices)
+                    }
                   if (filter) {
-                    withFiltered(merged, out.getColumn(0), offsets)(CrossTaskBatcher.split)
+                    withFiltered(merged, out.getColumn(0), offsets)(split)
                   } else {
-                    CrossTaskBatcher.split(out, offsets)
+                    split(out, offsets)
                   }
                 }
               }
@@ -199,6 +209,8 @@ private[rapids] case class CrossTaskProjection(
         stats.foreach(_.group += 1)
         outputs
       }
+      stats.foreach(s => sample.foreach(s.record))
+      answer
     }
     if (result.isEmpty) stats.foreach(_.miss += 1)
     result.map { table =>
