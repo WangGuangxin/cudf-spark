@@ -23,11 +23,13 @@ import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids.perf.ScanSplitHeuristic
 import org.apache.iceberg.SchemaParser
+import org.apache.iceberg.spark.SparkSchemaUtil
 
 import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan}
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.util.SerializableConfiguration
 
 class GpuSparkBatch(
@@ -55,11 +57,12 @@ class GpuSparkBatch(
 
     // The same key and size are used to decide and to record; no key, nothing recorded. Delete
     // files are checked at each planning, since runtime filtering can drop tasks that have them.
-    val key = parentScan.historyKey()
-      .filter(_ => GpuSparkBatch.withoutDeletes(parentScan.cpuScan))
+    val canResize = GpuSparkScan.sizable(parentScan.cpuScan) &&
+      GpuSparkBatch.withoutDeletes(parentScan.cpuScan)
+    val key = if (canResize) parentScan.historyKey() else None
     lazy val listedBytes =
       GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(parentScan.cpuScan))
-    val cpuPartitions = key.flatMap { k =>
+    val regrouped = key.flatMap { k =>
       GpuSparkBatch.regroup(parentScan.cpuScan, cpuBatch, listedBytes, (listed, icebergSplit) =>
         // Planning can run without an active session.
         SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession)
@@ -68,7 +71,42 @@ class GpuSparkBatch(
             // parallelism; it keeps the parallelism Spark keeps for file scans.
             ScanSplitHeuristic.learnedFileSplit(Some(k), spark, listed, icebergSplit)
           })
-    }.getOrElse(cpuBatch.planInputPartitions())
+    }.orElse {
+      if (!ScanSplitHeuristic.instance.isEnabled &&
+          canResize &&
+          !parentScan.queryUsesInputFile &&
+          parentScan.rapidsConf.isAdaptiveScanSplitEnabled) {
+        val minAutoConfigBytes = 64L * 1024 * 1024
+        val configuredSplit = GpuSparkScanAccess.configuredSplitSize(parentScan.cpuScan)
+        if (configuredSplit < minAutoConfigBytes) {
+          None
+        } else {
+          GpuSparkBatch.regroup(parentScan.cpuScan, cpuBatch, listedBytes,
+            (listed, icebergSplit) =>
+              if (listed <= 0L) {
+                icebergSplit
+              } else {
+                val minWaves = SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession)
+                  .map(s => (ScanSplitHeuristic.minPartitionNum(s) * 2L).max(32L))
+                  .getOrElse((sparkContext.defaultParallelism * 2L).max(32L))
+                val fullWidth = SparkSchemaUtil.convert(
+                  GpuSparkScanAccess.table(parentScan.cpuScan).schema()).defaultSize
+                val reqWidth = parentScan.readSchema().defaultSize
+                val baseSplit = configuredSplit.max(icebergSplit)
+                GpuFileSourceScanExec.chooseParquetSplitBytes(
+                  listed,
+                  baseSplit,
+                  minWaves,
+                  fullWidth,
+                  reqWidth,
+                  parentScan.rapidsConf.gpuTargetBatchSizeBytes)
+              })
+        }
+      } else {
+        None
+      }
+    }
+    val cpuPartitions = regrouped.getOrElse(cpuBatch.planInputPartitions())
     val partitions: Array[InputPartition] = cpuPartitions.map { partition =>
       new GpuSparkInputPartition(partition,
         parentScan.rapidsConf,

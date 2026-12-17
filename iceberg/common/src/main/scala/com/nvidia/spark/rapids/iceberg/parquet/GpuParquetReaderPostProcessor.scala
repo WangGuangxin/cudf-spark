@@ -789,8 +789,38 @@ class GpuParquetReaderPostProcessor(
   private lazy val expectedFields = expectedSchema.asStruct().fields().asScala
   private lazy val expectedSparkTypes = expectedFields.map(f => SparkSchemaUtil.convert(f.`type`()))
 
+  private[iceberg] def outputSparkTypes: Array[DataType] = expectedSparkTypes.toArray
+
   // Check if we can pass through the entire batch without any processing.
   private lazy val canPassThroughBatch: Boolean = rootAction == PassThrough
+
+  private def isStatelessCrossTaskAction(action: ColumnAction): Boolean = action match {
+    case PassThrough | _: UpCast | _: FillNull | _: FillDefault | _: FetchConstant =>
+      true
+    case ProcessList(elem) =>
+      isStatelessCrossTaskAction(elem)
+    case ProcessMap(k, v) =>
+      isStatelessCrossTaskAction(k) && isStatelessCrossTaskAction(v)
+    case ProcessStruct(actions, _) =>
+      actions.forall(isStatelessCrossTaskAction)
+    case FetchFilePath | FetchRowPosition | InheritRowId | _: InheritLastUpdatedSequenceNumber =>
+      false
+  }
+
+  private[iceberg] lazy val crossTaskGroupKey: Option[Any] = {
+    if (nativeRowPositionInputIndex.isDefined) {
+      None
+    } else if (canPassThroughBatch) {
+      Some("PassThrough")
+    } else if (isStatelessCrossTaskAction(rootAction)) {
+      val consts = outputConstantFieldIdsForCombining.iterator.map { fid =>
+        fid.intValue() -> idToConstant.get(fid)
+      }.toMap
+      Some((displayActionPlan(), consts))
+    } else {
+      None
+    }
+  }
 
   // Only constants that affect projected output need to participate in combining checks. Most
   // physical fields ignore constants, but physical lineage fields use file constants to fill

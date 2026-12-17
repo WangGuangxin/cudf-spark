@@ -33,7 +33,7 @@ import com.nvidia.spark.rapids.parquet.{CpuCompressionConfig, HostMemoryBuffersW
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.execution.datasources.PartitionedFile
-import org.apache.spark.sql.types.{LongType, StructType}
+import org.apache.spark.sql.types.{DataType, LongType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuMultiThreadIcebergParquetReader(
@@ -192,6 +192,34 @@ class GpuMultiThreadIcebergParquetReader(
         }.getOrElse(super.readBufferToBatches(buffer))
       }
 
+      override protected def crossTaskEligible(
+          buffer: HostMemoryBuffersWithMetaData): Boolean = {
+        val icebergFile = findIcebergFile(buffer.partitionedFile)
+        !multiThreadConf.hasFilePathMetadata &&
+          !multiThreadConf.hasRowPositionMetadata &&
+          !deletionVectors.containsKey(icebergFile) &&
+          deleteFilterProvider(icebergFile).isEmpty &&
+          Option(postProcessors.get(icebergFile)).exists(_.crossTaskGroupKey.isDefined)
+      }
+
+      override protected def crossTaskOutputTypes(
+          buffer: HostMemoryBuffersWithMetaData): Array[DataType] =
+        postProcessors.get(findIcebergFile(buffer.partitionedFile)).outputSparkTypes
+
+      override protected def crossTaskExtraKey(
+          buffer: HostMemoryBuffersWithMetaData): Option[Any] =
+        Option(postProcessors.get(findIcebergFile(buffer.partitionedFile)))
+          .flatMap(_.crossTaskGroupKey)
+
+      override protected def finalizeCrossTaskBatch(
+          batch: ColumnarBatch,
+          buffer: HostMemoryBuffersWithMetaData): ColumnarBatch = {
+        val pp = postProcessors.get(findIcebergFile(buffer.partitionedFile))
+        pp.synchronized {
+          pp.process(GpuColumnVector.incRefCounts(batch))
+        }
+      }
+
       override def readBatches(
           fileBufsAndMeta: HostMemoryBuffersWithMetaDataBase): Iterator[ColumnarBatch] = {
         val icebergFile = findIcebergFile(fileBufsAndMeta.partitionedFile)
@@ -199,14 +227,20 @@ class GpuMultiThreadIcebergParquetReader(
         require(postProcessor != null,
           s"Iceberg parquet partition file post processor does not exist for $icebergFile")
 
-        val postProcessed = super.readBatches(fileBufsAndMeta).map { batch =>
-          // Empty row-count batches are materialized with the Parquet read schema, so they still
-          // need Iceberg post-processing to match the expected output schema.
-          postProcessor.process(batch)
+        val rawIter = super.readBatches(fileBufsAndMeta)
+        rawIter match {
+          case ready: CrossTaskFusion.Ready =>
+            ready
+          case _ =>
+            val postProcessed = rawIter.map { batch =>
+              // Empty row-count batches are materialized with the Parquet read schema, so they
+              // still need Iceberg post-processing to match the expected output schema.
+              postProcessor.process(batch)
+            }
+            deleteFilterProvider(icebergFile)
+              .map(_.filterAndDelete(postProcessed))
+              .getOrElse(postProcessed)
         }
-        deleteFilterProvider(icebergFile)
-          .map(_.filterAndDelete(postProcessed))
-          .getOrElse(postProcessed)
       }
     }
   }

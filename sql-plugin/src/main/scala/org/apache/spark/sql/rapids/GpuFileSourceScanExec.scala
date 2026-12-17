@@ -780,7 +780,7 @@ case class GpuFileSourceScanExec(
 }
 
 object GpuFileSourceScanExec {
-  private[rapids] def chooseParquetSplitBytes(
+  def chooseParquetSplitBytes(
       listedBytes: Long,
       sparkSplitBytes: Long,
       minWaves: Long,

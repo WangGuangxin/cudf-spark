@@ -52,6 +52,8 @@ abstract class GpuSparkScan(val cpuScan: Scan,
   // Spark input-file expressions use the current split's path and offsets for the whole batch.
   override lazy val coalesceAfter: Boolean = !queryUsesInputFile && projectsMetadataOrIdentityColumn
 
+  override def supportsCrossTaskFusion: Boolean = !queryUsesInputFile && sizable
+
   private def projectsMetadataOrIdentityColumn: Boolean = {
     val schema = GpuSparkScanAccess.expectedSchema(cpuScan)
     val columns = schema.columns().asScala

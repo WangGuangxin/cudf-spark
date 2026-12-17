@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.shims
 
-import com.nvidia.spark.rapids.{GpuBatchScanExecMetrics, GpuScan}
+import com.nvidia.spark.rapids.{CrossTaskFusion, GpuBatchScanExecMetrics, GpuScan}
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 
 import org.apache.spark.rdd.RDD
@@ -64,7 +64,10 @@ abstract class GpuBatchScanExecBase(
     // Per execution: a re-run plan reuses `inputRDD`. The partitions are planned by now.
     HistorySizedFileScan.registerForExecution(scan, sparkContext)
     rdd.map { b =>
-      numOutputRows += b.numRows()
+      b match {
+        case _: CrossTaskFusion.Done =>
+        case _ => numOutputRows += b.numRows()
+      }
       b
     }
   }

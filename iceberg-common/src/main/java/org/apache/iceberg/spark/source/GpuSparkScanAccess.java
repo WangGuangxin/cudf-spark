@@ -175,6 +175,11 @@ public final class GpuSparkScanAccess {
     }
   }
 
+  /** The configured target split size before Iceberg's shuffle-partition adaptive adjustment. */
+  public static long configuredSplitSize(Scan scan) {
+    return readConf(scan).splitSize();
+  }
+
   /** The split size Iceberg groups this scan by, after its adaptive adjustment if it has one. */
   public static long splitSize(Scan scan) {
     long configured = readConf(scan).splitSize();

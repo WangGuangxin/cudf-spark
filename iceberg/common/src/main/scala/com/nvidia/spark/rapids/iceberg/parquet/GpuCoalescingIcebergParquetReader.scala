@@ -23,7 +23,7 @@ import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.parquet._
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuCoalescingIcebergParquetReader(
@@ -131,12 +131,30 @@ class GpuCoalescingIcebergParquetReader(
         !curExtra.postProcessor.compatibleForCombining(nextExtra.postProcessor)
       }
 
+      override protected def crossTaskOutputTypes(
+          readSchema: StructType,
+          extraInfo: ExtraInfo): Array[DataType] = extraInfo match {
+        case ice: IcebergParquetExtraInfo => ice.postProcessor.outputSparkTypes
+        case _ => super.crossTaskOutputTypes(readSchema, extraInfo)
+      }
+
+      override protected def crossTaskExtraKey(extraInfo: ExtraInfo): Option[Any] = {
+        if (hasFilePathMetadata) {
+          None
+        } else {
+          extraInfo match {
+            case ice: IcebergParquetExtraInfo => ice.postProcessor.crossTaskGroupKey
+            case _ => super.crossTaskExtraKey(extraInfo)
+          }
+        }
+      }
+
       override def finalizeOutputBatch(batch: ColumnarBatch,
           extraInfo: ExtraInfo): ColumnarBatch = {
-        extraInfo
-          .asInstanceOf[IcebergParquetExtraInfo]
-          .postProcessor
-          .process(GpuColumnVector.incRefCounts(batch))
+        val pp = extraInfo.asInstanceOf[IcebergParquetExtraInfo].postProcessor
+        pp.synchronized {
+          pp.process(GpuColumnVector.incRefCounts(batch))
+        }
       }
     }
   }

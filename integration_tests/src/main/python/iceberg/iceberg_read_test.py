@@ -1583,3 +1583,88 @@ def test_iceberg_parquet_dictionary_filter_moderate_metrics(
     assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
     assert not _has_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime')
     assert _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows') == 0
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_cross_task_fusion_and_adaptive_sizing(spark_tmp_table_factory, reader_type):
+    fact = get_full_table_name(spark_tmp_table_factory)
+    dim = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        spark.sql(f"""
+            CREATE TABLE {fact} (
+                id INT,
+                k INT,
+                amt DECIMAL(12, 2),
+                tag STRING,
+                dt DATE
+            ) USING ICEBERG
+            PARTITIONED BY (dt)
+            TBLPROPERTIES ('read.split.target-size'='131072')
+        """)
+        spark.sql(f"""
+            INSERT INTO {fact}
+            SELECT
+                CAST(id AS INT) AS id,
+                CAST(id % 64 AS INT) AS k,
+                CAST((id % 97) * 1.25 AS DECIMAL(12, 2)) AS amt,
+                concat('g', CAST(id % 5 AS STRING)) AS tag,
+                date_add(DATE '2024-01-01', CAST(id % 4 AS INT)) AS dt
+            FROM range(0, 16000, 1, 16)
+        """)
+        # Exercise Iceberg schema evolution (UpCast + FillNull) in GpuParquetReaderPostProcessor
+        spark.sql(f"ALTER TABLE {fact} ALTER COLUMN id TYPE BIGINT")
+        spark.sql(f"ALTER TABLE {fact} ADD COLUMN extra_opt BIGINT")
+
+        spark.sql(f"CREATE TABLE {dim} (k INT, weight DECIMAL(8, 2)) USING ICEBERG")
+        spark.sql(f"""
+            INSERT INTO {dim}
+            SELECT CAST(id AS INT), CAST((id % 7) + 1.5 AS DECIMAL(8, 2))
+            FROM range(0, 64, 1, 2)
+        """)
+
+    with_cpu_session(setup)
+
+    base_conf = {
+        'spark.cudf.sql.format.parquet.reader.type': reader_type,
+        'spark.cudf.sql.metrics.level': 'MODERATE',
+        'spark.cudf.sql.experimental.adaptiveScanSplit': 'true',
+        'spark.cudf.sql.experimental.adaptiveInitialPartitions': 'true',
+        'spark.cudf.sql.experimental.crossTaskBatching': 'true',
+        'spark.cudf.sql.experimental.crossTaskShuffleSlicing': 'true',
+        'spark.sql.adaptive.enabled': 'true',
+        'spark.sql.adaptive.coalescePartitions.enabled': 'true',
+        'spark.sql.adaptive.coalescePartitions.initialPartitionNum': '256',
+    }
+
+    def star_rollup_agg(spark):
+        return spark.sql(f"""
+            SELECT /*+ BROADCAST(d) */
+                   f.dt, f.tag,
+                   COUNT(f.id) AS cnt,
+                   SUM(f.amt * d.weight) AS weighted_sum,
+                   COUNT(f.extra_opt) AS opt_cnt
+            FROM {fact} f
+            JOIN {dim} d ON f.k = d.k
+            WHERE f.id >= 500 AND f.dt >= DATE '2024-01-02'
+            GROUP BY ROLLUP(f.dt, f.tag)
+        """)
+
+    assert_gpu_and_cpu_are_equal_collect(star_rollup_agg, conf=base_conf)
+
+    shuffle_conf = copy_and_update(base_conf, {
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+    })
+
+    def shuffle_join_agg(spark):
+        return spark.sql(f"""
+            SELECT f.dt, SUM(f.amt + d.weight) AS total_val, COUNT(*) AS n
+            FROM {fact} f
+            JOIN {dim} d ON f.k = d.k
+            WHERE f.id < 12000
+            GROUP BY f.dt
+        """)
+
+    assert_gpu_and_cpu_are_equal_collect(shuffle_join_agg, conf=shuffle_conf)

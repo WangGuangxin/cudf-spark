@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.read.Scan
+import org.apache.spark.sql.connector.read.SupportsReportStatistics
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
@@ -46,6 +47,7 @@ import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.csv.CSVScan
 import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec, ShuffleExchangeExec}
@@ -1385,6 +1387,28 @@ private[rapids] object GpuAdaptiveInitialPartitions extends Logging {
       if (other.children.isEmpty) 0 else other.children.map(shuffleDepth).max
   }
 
+  private[rapids] def estimateBatchScanBytes(
+      scan: Scan,
+      underMapAgg: Boolean): Option[BigInt] = scan match {
+    case s: SupportsReportStatistics =>
+      val stats = s.estimateStatistics()
+      if (stats != null && stats.sizeInBytes().isPresent) {
+        val estBytes = stats.sizeInBytes().getAsLong
+        if (estBytes > 0L && estBytes < Long.MaxValue) {
+          val base = BigInt(estBytes)
+          Some(if (underMapAgg) (base / 2).max(BigInt(1)) else base)
+        } else if (estBytes == 0L &&
+            stats.numRows().isPresent && stats.numRows().getAsLong == 0L) {
+          Some(BigInt(0))
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    case _ => None
+  }
+
   private def estimateLeafStageBytes(
       node: SparkPlan,
       underMapAgg: Boolean): Option[BigInt] = node match {
@@ -1410,6 +1434,8 @@ private[rapids] object GpuAdaptiveInitialPartitions extends Logging {
         val weighted = if (underMapAgg) projBytes else projBytes * 2
         Some(weighted)
       }
+    case batchScan: BatchScanExec =>
+      estimateBatchScanBytes(batchScan.scan, underMapAgg)
     case _: LocalTableScanExec =>
       Some(BigInt(0))
     case leaf: LeafExecNode if leaf.output.isEmpty =>

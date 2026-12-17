@@ -22,7 +22,7 @@ package com.nvidia.spark.rapids.shims
 import scala.collection.immutable.ArraySeq
 
 import com.google.common.base.Objects
-import com.nvidia.spark.rapids.{GpuBatchScanExecMetrics, GpuMetric, GpuScan}
+import com.nvidia.spark.rapids.{CrossTaskFusion, GpuBatchScanExecMetrics, GpuMetric, GpuScan}
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 
 import org.apache.spark.SparkException
@@ -203,7 +203,10 @@ case class GpuBatchScanExec(
     // Per execution: a re-run plan reuses `inputRDD`. The partitions are planned by now.
     HistorySizedFileScan.registerForExecution(scan, sparkContext)
     rdd.map { b =>
-      numOutputRows += b.numRows()
+      b match {
+        case _: CrossTaskFusion.Done =>
+        case _ => numOutputRows += b.numRows()
+      }
       b
     }
   }

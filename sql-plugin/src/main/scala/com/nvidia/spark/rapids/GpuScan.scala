@@ -22,6 +22,9 @@ trait GpuScan extends Scan with ScanWithMetrics {
   /** Whether the physical plan should coalesce batches produced by this scan. */
   def coalesceAfter: Boolean = false
 
+  /** Whether this scan supports cross-task GPU batching and operator fusion. */
+  def supportsCrossTaskFusion: Boolean = false
+
   /** Create a version of this scan with input file name support */
   def withInputFile(): GpuScan
 }

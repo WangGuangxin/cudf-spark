@@ -24,6 +24,7 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.PreProjectSplitIterator.KEY_NUM_PRE_SPLIT
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.lore.GpuLore.{LORE_DUMP_PATH_TAG, LORE_DUMP_RDD_TAG}
+import com.nvidia.spark.rapids.shims.GpuBatchScanExecBase
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.execution.SparkPlan
@@ -711,7 +712,7 @@ object CrossTaskFusion {
       terminalShuffle: Option[TerminalShuffleOp]): Option[RDD[ColumnarBatch]] = {
     val reversedOps = new ArrayBuffer[StepOp]()
     var cur: SparkPlan = startNode
-    var reachedScan: Option[GpuFileSourceScanExec] = None
+    var reachedScan: Option[GpuExec] = None
     var supportedChain = true
 
     while (supportedChain && reachedScan.isEmpty) {
@@ -722,6 +723,12 @@ object CrossTaskFusion {
           case scan: GpuFileSourceScanExec
               if !scan.queryUsesInputFile && !scan.queryUsesInputFileName &&
                 scan.relation.fileFormat.isInstanceOf[GpuReadParquetFileFormat] &&
+                scan.output.nonEmpty &&
+                scan.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) =>
+            reachedScan = Some(scan)
+
+          case scan: GpuBatchScanExecBase
+              if scan.scan.supportsCrossTaskFusion &&
                 scan.output.nonEmpty &&
                 scan.output.forall(a => CrossTaskProjection.supportedType(a.dataType)) =>
             reachedScan = Some(scan)

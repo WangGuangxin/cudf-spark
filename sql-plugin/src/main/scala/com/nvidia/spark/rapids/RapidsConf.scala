@@ -1324,6 +1324,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val isCpuBridgeEnabled: Boolean = get(ENABLE_CPU_BRIDGE)
 
+  lazy val isAdaptiveScanSplitEnabled: Boolean = get(ADAPTIVE_SCAN_SPLIT)
+
   lazy val bridgeDisallowList: Set[String] = {
     val listString = get(BRIDGE_DISALLOW_LIST)
     if (listString.nonEmpty) {

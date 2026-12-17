@@ -16,7 +16,12 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.OptionalLong
+
 import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.connector.read.{Scan, Statistics, SupportsReportStatistics}
+import org.apache.spark.sql.types.{LongType, StructType}
 
 class AdaptiveInitialPartitionsSuite extends AnyFunSuite {
   test("GpuAdaptiveInitialPartitions scales ceilings while respecting waves and hysteresis") {
@@ -31,5 +36,22 @@ class AdaptiveInitialPartitionsSuite extends AnyFunSuite {
     assert(GpuAdaptiveInitialPartitions.chooseInitialPartitions(
       BigInt(170L) * gib, ceiling = 200, cpuSlots = 32, gpuSlots = 8,
       targetBatchBytes = gib) == 200)
+  }
+
+  test("GpuAdaptiveInitialPartitions estimates DSv2 BatchScan size from statistics") {
+    val gib = 1024L * 1024L * 1024L
+    val stats = new Statistics {
+      override def sizeInBytes(): OptionalLong = OptionalLong.of(16L * gib)
+      override def numRows(): OptionalLong = OptionalLong.of(1000000L)
+    }
+    val scan = new Scan with SupportsReportStatistics {
+      override def readSchema(): StructType = new StructType().add("k", LongType)
+      override def estimateStatistics(): Statistics = stats
+    }
+
+    assert(GpuAdaptiveInitialPartitions.estimateBatchScanBytes(
+      scan, underMapAgg = false).contains(BigInt(16L * gib)))
+    assert(GpuAdaptiveInitialPartitions.estimateBatchScanBytes(
+      scan, underMapAgg = true).contains(BigInt(8L * gib)))
   }
 }

@@ -60,9 +60,35 @@ trait GpuBatchScanExecMetrics extends GpuExec {
       createMetric(MODERATE_LEVEL, DESCRIPTION_ICEBERG_DV_POSITIONS),
     ICEBERG_DV_LOAD_TIME ->
       createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_ICEBERG_DV_LOAD_TIME),
-  ) ++ fileCacheMetrics ++ parquetRowGroupMetrics ++ scanCustomMetrics
+  ) ++ fileCacheMetrics ++ parquetRowGroupMetrics ++ crossTaskScanMetrics ++ scanCustomMetrics
 
   lazy val fileCacheMetrics: Map[String, GpuMetric] = createFileCacheMetrics()
+
+  private lazy val crossTaskScanMetrics: Map[String, GpuMetric] = {
+    if (RapidsConf.CROSS_TASK_BATCHING.get(conf) ||
+        RapidsConf.CROSS_TASK_SHUFFLE_SLICING.get(conf)) {
+      Map(
+        FUSED_SCAN_GROUPS -> createMetric(MODERATE_LEVEL, "cross-task fused groups"),
+        SCAN_ADMISSION_WAITS -> createMetric(MODERATE_LEVEL, "scan admission waits"),
+        SCAN_QUEUED_GROUPS -> createMetric(MODERATE_LEVEL, "scan queued groups"),
+        SCAN_QUEUED_INPUTS -> createMetric(MODERATE_LEVEL, "scan queued inputs"),
+        SCAN_GROUP_REQUESTS -> createMetric(MODERATE_LEVEL, "scan worker group requests"),
+        SCAN_WORKER_GROUPS -> createMetric(MODERATE_LEVEL, "scan worker groups"),
+        SCAN_WORKER_INPUTS -> createMetric(MODERATE_LEVEL, "scan worker inputs"),
+        SCAN_PRODUCER_REFILLS -> createMetric(MODERATE_LEVEL, "scan refills before worker result"),
+        SCAN_READ_AHEAD -> createMetric(MODERATE_LEVEL, "scan read ahead chunks"),
+        SCAN_READ_AHEAD_HITS -> createMetric(MODERATE_LEVEL, "scan ready chunks"),
+        SCAN_GPU_SUBMITTED -> createMetric(MODERATE_LEVEL, "scan GPU requests"),
+        SCAN_GPU_DECODED -> createMetric(MODERATE_LEVEL, "scan worker decoded chunks"),
+        SCAN_GPU_READY -> createMetric(MODERATE_LEVEL, "scan GPU ready chunks"),
+        SCAN_OVERLAPPED_COPIES ->
+          createMetric(MODERATE_LEVEL, "scan copies during decode or admission"),
+        FUSED_SCAN_INPUTS -> createMetric(MODERATE_LEVEL, "cross-task fused inputs"),
+        FUSED_SCAN_BYTES -> createSizeMetric(MODERATE_LEVEL, "cross-task decoded bytes"))
+    } else {
+      Map.empty
+    }
+  }
 
   // Delta V2 and Iceberg scans don't register these yet, so their row group counts are dropped.
   private lazy val parquetRowGroupMetrics: Map[String, GpuMetric] = scan match {
