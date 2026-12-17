@@ -16,9 +16,9 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, RandomAccessFile}
+import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException}
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
+import java.nio.channels.{ClosedChannelException, FileChannel}
 
 import scala.util.control.NonFatal
 
@@ -37,9 +37,9 @@ object PartialFileStorageMode extends Enumeration {
   val FILE_ONLY, MEMORY_WITH_SPILL = Value
 }
 
-/** Marks only the expected acquire-after-close race; other lease failures must stay visible. */
+/** Distinguishes reads and lease requests after close from other failures. */
 private[rapids] final class ClosedPartialFileHandleException
-    extends IllegalStateException("Cannot acquire a read lease on a closed partial file handle")
+    extends IllegalStateException("Cannot read from a closed partial file handle")
 
 /**
  * A specialized spillable handle for partial files that provides unified write/read
@@ -121,7 +121,6 @@ class SpillablePartialFileHandle private (
   private var totalBytesWritten: Long = 0L
 
   // Random access read state (for concurrent readAt() method)
-  private var randomAccessFile: Option[RandomAccessFile] = None
   private var fileChannel: Option[FileChannel] = None
 
   // Initialize host buffer for MEMORY_WITH_SPILL mode
@@ -499,9 +498,18 @@ class SpillablePartialFileHandle private (
     }
 
     def readFromFileChannel(): Int = {
-      ensureFileChannelOpen()
-      val buf = ByteBuffer.wrap(bytes, offset, actualLength)
-      fileChannel.get.read(buf, position)
+      def read(channel: FileChannel): Int =
+        channel.read(ByteBuffer.wrap(bytes, offset, actualLength), position)
+
+      val channel = getReadChannel(shared = true)
+      try {
+        read(channel)
+      } catch {
+        case _: ClosedChannelException if !Thread.currentThread().isInterrupted =>
+          // Another reader can be interrupted after we check isOpen. Retry this positional
+          // read once on a private channel so another cancellation cannot close it.
+          withResource(getReadChannel(shared = false))(read)
+      }
     }
 
     // FILE_ONLY mode or already spilled: read from file directly
@@ -535,15 +543,20 @@ class SpillablePartialFileHandle private (
     }
   }
 
-  /**
-   * Ensure FileChannel is open for random access reading.
-   * Thread-safe: uses synchronized to prevent duplicate channel creation.
-   */
-  private def ensureFileChannelOpen(): Unit = synchronized {
-    if (fileChannel.isEmpty) {
-      val raf = new RandomAccessFile(file, "r")
-      randomAccessFile = Some(raf)
-      fileChannel = Some(raf.getChannel)
+  // The handle owns the shared channel. The caller must close a private channel.
+  private def getReadChannel(shared: Boolean): FileChannel = synchronized {
+    if (closed) {
+      throw new ClosedPartialFileHandleException
+    }
+    fileChannel match {
+      // Interrupting a positional read closes the channel for every reader of this handle.
+      case Some(channel) if shared && channel.isOpen => channel
+      case _ =>
+        val channel = FileChannel.open(file.toPath)
+        if (shared) {
+          fileChannel = Some(channel)
+        }
+        channel
     }
   }
 
@@ -842,7 +855,7 @@ class SpillablePartialFileHandle private (
     var interrupted = false
     try {
       // Collect resources to close under lock, then close them outside lock
-      val (bos, fos, bis, fis, fc, raf) = synchronized {
+      val (bos, fos, bis, fis, fc) = synchronized {
         // Wait for any in-progress spill to complete before closing buffer.
         // close() has already committed this handle's closed state, so cleanup must finish even
         // if this thread is interrupted while waiting. Restore the interrupt flag after cleanup.
@@ -869,7 +882,7 @@ class SpillablePartialFileHandle private (
 
         // Collect streams/channels to close
         val result = (bufferedOutputStream, fileOutputStream,
-          bufferedInputStream, fileInputStream, fileChannel, randomAccessFile)
+          bufferedInputStream, fileInputStream, fileChannel)
 
         // Clear references
         bufferedOutputStream = None
@@ -877,7 +890,6 @@ class SpillablePartialFileHandle private (
         bufferedInputStream = None
         fileInputStream = None
         fileChannel = None
-        randomAccessFile = None
 
         // Release host buffer (removes from SpillFramework tracking and closes buffer)
         releaseHostResource()
@@ -891,7 +903,6 @@ class SpillablePartialFileHandle private (
       tryClose(bis, "bufferedInputStream")
       tryClose(fis, "fileInputStream")
       tryClose(fc, "fileChannel")
-      tryClose(raf, "randomAccessFile")
 
       // Delete file if it exists
       if (file != null && file.exists()) {
