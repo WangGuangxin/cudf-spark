@@ -193,10 +193,11 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
       targetBatchSize: Long,
       minSplitSize: Option[Long] = None,
       forceSplitRetry: Boolean = false,
-      asyncHostRead: Boolean = false): Unit = {
+      asyncHostRead: Boolean = false,
+      asyncGpuRead: Boolean = false): Unit = {
     TrampolineUtil.cleanupAnyExistingSession()
     val conf = createSparkConf()
-    if (asyncHostRead) {
+    if (asyncHostRead || asyncGpuRead) {
       // Force the serialized result through disk before GPU materialization.
       conf.set(RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key, "1")
     }
@@ -219,13 +220,17 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
           // Simulate the full shuffle round-trip: serialize to stream, then deserialize back
           val serializedData = serializeBatchesToStream(serializedPartitions, dataTypes)
           val input = deserializeStreamToIterator(serializedData, dataTypes)
+          val caller = Thread.currentThread()
           val kudoBatchesIter = new Iterator[ColumnarBatch] {
             private var eof = false
 
             override def hasNext: Boolean = {
               // A producer that observed EOF while filling the last batch must not
               // reserve another batch and probe the stream again.
-              if (asyncHostRead) assert(!eof)
+              if (asyncHostRead || asyncGpuRead) {
+                assert(Thread.currentThread() != caller)
+                assert(!eof)
+              }
               eof = !input.hasNext
               !eof
             }
@@ -238,7 +243,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
           val readOption = if (asyncHostRead) {
             createReadOption().copy(kudoMode = RapidsConf.ShuffleKudoMode.CPU, useAsync = true)
           } else {
-            createReadOption()
+            createReadOption().copy(useAsync = asyncGpuRead)
           }
 
           // Get the coalescing iterator
@@ -246,7 +251,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
             case Some(minSize) =>
               GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
                 kudoBatchesIter, targetBatchSize, dataTypes, readOption, metricsMap,
-                prefetchFirstBatch = false, minSplitSize = minSize)
+                prefetchFirstBatch = asyncGpuRead, minSplitSize = minSize)
             case None =>
               GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
                 kudoBatchesIter, targetBatchSize, dataTypes, readOption, metricsMap)
@@ -286,6 +291,15 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("async kudo handles multiple batches from one stream with an oversized table") {
     runKudoShuffleTest(targetBatchSize = 1, asyncHostRead = true)
+  }
+
+  test("GPU Kudo prefetch round trips spilled oversized inputs in order") {
+    runKudoShuffleTest(targetBatchSize = 1, asyncGpuRead = true)
+  }
+
+  test("GPU Kudo prefetch drains split retries on the consuming thread") {
+    runKudoShuffleTest(targetBatchSize = 100000, minSplitSize = Some(1L),
+      forceSplitRetry = true, asyncGpuRead = true)
   }
 
   test("GPU kudo partitioning with deserialization and split retry") {

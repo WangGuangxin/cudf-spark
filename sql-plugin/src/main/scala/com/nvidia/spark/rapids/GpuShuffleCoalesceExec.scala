@@ -34,7 +34,6 @@ import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, KudoHostMergeResultW
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
-import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -118,34 +117,18 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
 case class CoalesceReadOption private(
     kudoEnabled: Boolean, kudoMode: RapidsConf.ShuffleKudoMode.Value, useAsync: Boolean)
 
-object CoalesceReadOption extends Logging {
-
-  private def resolveUseAsync(gpuKudo: Boolean,
-      useAsync: Boolean): Boolean = {
-    if (useAsync && gpuKudo) {
-      logWarning("Both shuffle async read and kudo GPU mode are enabled. These configurations " +
-        "should not be set together. Giving precedence to GPU kudo mode and disabling async read.")
-      false
-    } else {
-      useAsync
-    }
-  }
-
+object CoalesceReadOption {
   def apply(conf: SQLConf): CoalesceReadOption = {
     val kudoEnabled = RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf)
     val kudoMode = RapidsConf.ShuffleKudoMode.withName(RapidsConf.SHUFFLE_KUDO_READ_MODE.get(conf))
     val useAsync = RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.get(conf)
 
-    val finalUseAsync = resolveUseAsync(
-      kudoEnabled && kudoMode == RapidsConf.ShuffleKudoMode.GPU, useAsync)
-
-    CoalesceReadOption(kudoEnabled, kudoMode, finalUseAsync)
+    CoalesceReadOption(kudoEnabled, kudoMode, useAsync)
   }
 
   def apply(conf: RapidsConf): CoalesceReadOption = {
-    val finalUseAsync = resolveUseAsync(
-      conf.shuffleKudoGpuSerializerReadEnabled, conf.shuffleAsyncReadEnabled)
-    CoalesceReadOption(conf.shuffleKudoSerializerEnabled, conf.shuffleKudoReadMode, finalUseAsync)
+    CoalesceReadOption(conf.shuffleKudoSerializerEnabled, conf.shuffleKudoReadMode,
+      conf.shuffleAsyncReadEnabled)
   }
 }
 
@@ -243,8 +226,13 @@ object GpuShuffleCoalesceUtils {
     val readThrottlingMetric = metricsMap(GpuMetric.READ_THROTTLING_TIME)
     val hostIter: Iterator[_ <: AutoCloseable] = if (readOption.kudoEnabled) {
       if (readOption.kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
-        new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
-          inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
+        if (readOption.useAsync) {
+          new KudoGpuPrefetchIterator(iter, targetSize, dataTypes, concatTimeMetric,
+            inBatchesMetric, inRowsMetric, readThrottlingMetric, minSplitSize)
+        } else {
+          new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
+            inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
+        }
       } else {
         new KudoHostShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
           inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize,
@@ -308,6 +296,9 @@ object GpuShuffleCoalesceUtils {
  */
 trait CoalescedHostResult extends AutoCloseable {
   private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] = Seq.empty
+
+  // GPU Kudo can produce additional output batches after a split retry.
+  private[rapids] def hasPendingSplit: Boolean = false
 
   /** Convert itself to a GPU batch */
   def toGpuBatch(dataTypes: Array[DataType]): ColumnarBatch
@@ -841,6 +832,84 @@ class KudoHostShuffleCoalesceIterator(
       CloseableTableSeqWithTargetSize[KudoSerializedTableColumn] =>
       Seq[CloseableTableSeqWithTargetSize[KudoSerializedTableColumn]]] = {
     Some(GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(tableOperator, minSplitSizeForRetry))
+  }
+}
+
+/**
+ * Group serialized Kudo tables on the producer. No CPU merge or GPU work is
+ * performed here. The consumer owns the tables until every retry is drained.
+ */
+private[rapids] class KudoGpuPrefetchIterator(
+    iter: Iterator[ColumnarBatch],
+    targetSize: Long,
+    dataTypes: Array[DataType],
+    concatTime: GpuMetric,
+    inputBatches: GpuMetric,
+    inputRows: GpuMetric,
+    throttling: GpuMetric,
+    minSplitSize: Long)
+  extends HostCoalesceIteratorBase[KudoSerializedTableColumn](iter, targetSize,
+    concatTime, inputBatches, inputRows, throttling, useAsync = true,
+    minSplitSize = minSplitSize) {
+
+  private val gpu = new KudoGpuTableOperator(dataTypes)
+  private val split = GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(gpu, minSplitSize)
+
+  override private[rapids] def lookahead: Option[SpillableHostBuffer] =
+    Option(serializedTables.peekFirst()).flatMap(col => Option(col.spillableKudoTable.shb))
+
+  override protected val tableOperator =
+    new SerializedTableOperator[KudoSerializedTableColumn, CoalescedHostResult] {
+      override def getDataLen(t: KudoSerializedTableColumn): Long = gpu.getDataLen(t)
+      override def getNumRows(t: KudoSerializedTableColumn): Int = gpu.getNumRows(t)
+      override def concat(tables: Array[KudoSerializedTableColumn]): CoalescedHostResult =
+        new DeferredMerge(tables)
+    }
+
+  // Fill once per reservation, even if the caller probes hasNext repeatedly.
+  // A stream containing only empty partitions produces no batch.
+  private var bufferedInput = false
+
+  override def hasNext: Boolean = {
+    if (!bufferedInput && !exhausted) {
+      NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
+        bufferNextBatch()
+      }
+      bufferedInput = numTablesInBatch > 0
+    }
+    bufferedInput
+  }
+
+  override def next(): CoalescedHostResult = {
+    if (!hasNext) throw new NoSuchElementException("No more Kudo tables")
+    bufferedInput = false
+    closeOnExcept(extractAndUpdateBatch()) { tables => tableOperator.concat(tables.toArray) }
+  }
+
+  private class DeferredMerge(tables: Array[KudoSerializedTableColumn])
+      extends CoalescedHostResult {
+    override val getDataSize: Long = tables.iterator.map(gpu.getDataLen).sum
+    override private[rapids] def prefetchBuffers: Seq[SpillableHostBuffer] =
+      tables.iterator.map(_.spillableKudoTable.shb).filter(_ != null).toVector
+
+    // Construct the retry iterator on the Spark task thread, after GPU admission.
+    private var attempts: Option[Iterator[ColumnarBatch] with AutoCloseable] = None
+
+    override def toGpuBatch(types: Array[DataType]): ColumnarBatch = concatTime.ns {
+      if (attempts.isEmpty) {
+        val size = AutoCloseableTargetSize(targetSize, minSplitSize, getDataSize)
+        val input = CloseableTableSeqWithTargetSize(tables.toIndexedSeq, size)
+        attempts = Some(withRetry(input, split) { part => gpu.concat(part.toArray) })
+      }
+      attempts.get.next()
+    }
+
+    override private[rapids] def hasPendingSplit: Boolean = attempts.exists(_.hasNext)
+
+    override def close(): Unit = attempts match {
+      case Some(retry) => retry.safeClose()
+      case None => tables.safeClose()
+    }
   }
 }
 

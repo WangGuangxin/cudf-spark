@@ -16,11 +16,13 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.io.async.{AcquireSuccessful, AsyncRunner, HostMemoryPool, ResourceBoundedThreadExecutor, UnifiedHostPrefetchController}
+import com.nvidia.spark.rapids.jni.kudo.KudoSerializer
 import org.scalatest.concurrent.{Eventually, TimeLimitedTests}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
@@ -49,12 +51,14 @@ class BoundedPrefetchSuite extends AnyFunSuite with Eventually with TimeLimitedT
     }
   }
 
-  test("GPU Kudo disables async shuffle without enabling bounded scan or yield") {
+  test("GPU Kudo supports async shuffle without enabling bounded scan or yield") {
     val conf = new RapidsConf(Map(
       RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key -> "true",
       RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "GPU",
       RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> "true"))
-    assert(!CoalesceReadOption(conf).useAsync)
+    assert(CoalesceReadOption(conf).useAsync)
+    assert(!CoalesceReadOption(new RapidsConf(Map(
+      RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "GPU"))).useAsync)
     assert(ThreadPoolConfBuilder(conf).build().isInstanceOf[DefaultThreadPoolConf])
     assert(!conf.memoryAwareYieldEnabled)
   }
@@ -145,6 +149,75 @@ class BoundedPrefetchSuite extends AnyFunSuite with Eventually with TimeLimitedT
       new ColumnarBatch(Array.empty, rows)
     override def getDataSize: Long = 10L
     override def close(): Unit = closed.incrementAndGet()
+  }
+
+  test("GPU split results retain one reservation and precede the next prefetched batch") {
+    val caller = Thread.currentThread()
+    for (stopEarly <- Seq(true, false)) {
+      val controller = new UnifiedHostPrefetchController(100, _ => 2)
+      val closed = new AtomicInteger()
+      val split = new Batch(0, closed) {
+        private var count = 0
+        override def toGpuBatch(types: Array[DataType]): ColumnarBatch = {
+          assert(Thread.currentThread() == caller)
+          count += 1
+          new ColumnarBatch(Array.empty, count)
+        }
+        override private[rapids] def hasPendingSplit: Boolean = count < 2
+      }
+      val input = Iterator(split, new Batch(3, closed))
+      withResource(new GpuShuffleAsyncCoalesceIterator(input, Array.empty, 10,
+          controller = controller)) { it =>
+        withResource(it.next())(b => assert(b.numRows() == 1))
+        assert(it.hasNext && it.hasNext)
+        eventually { assert(controller.reservedBytes == 20) }
+        assert(closed.get() == 0)
+        if (!stopEarly) {
+          withResource(it.next())(b => assert(b.numRows() == 2))
+          withResource(it.next())(b => assert(b.numRows() == 3))
+          assert(!it.hasNext)
+        }
+      }
+      assert(closed.get() == 2)
+      assert(controller.reservedBytes == 0)
+    }
+  }
+
+  test("GPU Kudo prefetch keeps row-only lookahead across the Int row limit") {
+    val bytes = new ByteArrayOutputStream()
+    Seq(Int.MaxValue - 3, 3, 4, 5).foreach(n => KudoSerializer.writeRowCountToStream(bytes, n))
+    val in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray))
+    val input = new KudoSerializedBatchIterator(in, NoopMetric).map(_._2)
+    val controller = new UnifiedHostPrefetchController(10, _ => 2)
+    val producer = new KudoGpuPrefetchIterator(input, 10, Array.empty,
+      NoopMetric, NoopMetric, NoopMetric, NoopMetric, 1)
+    withResource(new GpuShuffleAsyncCoalesceIterator(producer, Array.empty, 10,
+        controller = controller)) { it =>
+      withResource(it.next())(b => assert(b.numCols() == 0 && b.numRows() == Int.MaxValue))
+      withResource(it.next())(b => assert(b.numCols() == 0 && b.numRows() == 9))
+      assert(!it.hasNext)
+    }
+    assert(controller.reservedBytes == 0)
+  }
+
+  test("GPU Kudo producer skips empty inputs on the reader thread") {
+    val controller = new UnifiedHostPrefetchController(10, _ => 2)
+    val caller = Thread.currentThread()
+    val seen = new AtomicInteger()
+    val input = Iterator.fill(3) {
+      assert(Thread.currentThread() != caller)
+      assert(controller.reservedBytes == 10)
+      seen.incrementAndGet()
+      new ColumnarBatch(Array.empty, 0)
+    }
+    val producer = new KudoGpuPrefetchIterator(input, 10, Array.empty,
+      NoopMetric, NoopMetric, NoopMetric, NoopMetric, 1)
+    withResource(new GpuShuffleAsyncCoalesceIterator(producer, Array.empty, 10,
+        controller = controller)) { it =>
+      assert(!it.hasNext && !it.hasNext)
+    }
+    assert(seen.get() == 3)
+    assert(controller.reservedBytes == 0)
   }
 
   test("double buffering preserves order, applies backpressure and drains on early close") {

@@ -541,8 +541,14 @@ object GpuShuffledHashJoinExec extends Logging {
       iter.head.column(0) match {
         case _: KudoSerializedTableColumn =>
           if (readOption.kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
-            val gpuIter = new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes,
-              concatTimeMetric = concatTime, readOption = readOption)
+            val gpuIter = if (readOption.useAsync) {
+              val metrics = Map(GpuMetric.CONCAT_TIME -> concatTime).withDefaultValue(NoopMetric)
+              GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+                iter, targetSize, dataTypes, readOption, metrics)
+            } else {
+              new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes,
+                concatTimeMetric = concatTime, readOption = readOption)
+            }
             retIter = Some((gpuIter, false)) // GPU batches
           } else {
             val hostIter = new KudoHostShuffleCoalesceIterator(iter, targetSize, dataTypes,

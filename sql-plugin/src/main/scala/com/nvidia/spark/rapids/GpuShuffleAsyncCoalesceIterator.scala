@@ -52,6 +52,8 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
   private var lookaheadCharge: Option[AutoCloseable] = None
   private val capacity = 2
   private val queue = mutable.Queue.empty[Entry]
+  // Kept on the task thread until the final split consumes the serialized inputs.
+  private var pending: Option[Entry] = None
   private var started = false
   private var finished = false
   private var failure: Throwable = _
@@ -71,8 +73,11 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
 
   private def readNext(): Boolean = {
     val start = System.nanoTime()
-    // Budget both the input tables and the concat destination until ready.
-    val estimate = math.min(targetBatchSize, Long.MaxValue / 2) * 2
+    // GPU Kudo queues only serialized inputs. CPU merges also allocate a destination.
+    val estimate = iter match {
+      case _: KudoGpuPrefetchIterator => targetBatchSize
+      case _ => math.min(targetBatchSize, Long.MaxValue / 2) * 2
+    }
     val lease = controller.reserve(taskId, estimate, () => demanded).get
     throttleTime.addAndGet(System.nanoTime() - start)
     closeOnExcept(lease) { _ =>
@@ -173,28 +178,35 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     readThrottlingMetric += throttleTime.getAndSet(0L)
   }
 
-  override def hasNext: Boolean = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
-    awaitResult()
-    synchronized {
-      if (queue.isEmpty && failure != null) throw failure
-      queue.nonEmpty
+  override def hasNext: Boolean = pending.nonEmpty ||
+    GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
+      awaitResult()
+      synchronized {
+        if (queue.isEmpty && failure != null) throw failure
+        queue.nonEmpty
+      }
     }
-  }
 
   override def next(): ColumnarBatch = {
     if (!hasNext) throw new NoSuchElementException("No more batches")
-    val entry = synchronized {
-      val head = queue.dequeue()
-      notifyAll()
-      head
+    val entry = pending.getOrElse {
+      synchronized {
+        val head = queue.dequeue()
+        notifyAll()
+        head
+      }
     }
-    withResource(entry) { batch =>
+    pending = None
+    try {
       GpuSemaphore.acquireIfNecessary(context)
-      closeOnExcept(opTimeMetric.ns(batch.result.toGpuBatch(dataTypes))) { gpuCB =>
+      closeOnExcept(opTimeMetric.ns(entry.result.toGpuBatch(dataTypes))) { gpuCB =>
         outputBatchesMetric += 1
         outputRowsMetric += gpuCB.numRows()
+        if (entry.result.hasPendingSplit) pending = Some(entry)
         gpuCB
       }
+    } finally {
+      if (pending.isEmpty) entry.safeClose()
     }
   }
 
@@ -206,7 +218,9 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
         closed = true
         producer.interrupt()
         notifyAll()
-        Some(queue.dequeueAll(_ => true))
+        val remaining = pending.toList ++ queue.dequeueAll(_ => true)
+        pending = None
+        Some(remaining)
       }
     }
     cleanup.foreach { remaining =>
